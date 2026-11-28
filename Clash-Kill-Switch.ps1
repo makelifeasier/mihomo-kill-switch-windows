@@ -1,0 +1,771 @@
+[CmdletBinding()]
+param(
+    [string]$TunAlias = 'Meta',
+    [string]$ClashExe = "$env:ProgramFiles\Clash Verge\verge-mihomo.exe",
+    [string]$CageExe = 'D:\Cage\resources\mihomo.exe',
+    [string]$MihomoConfig,
+    [switch]$Validate,
+    [switch]$Status,
+    [switch]$Tray,
+    [switch]$Probe,
+    [switch]$AuditSublayers,
+    [Nullable[bool]]$PinUpstream = $null,
+    [Nullable[bool]]$PacketFallback = $null,
+    [Nullable[bool]]$BlockPhysicalIpv6 = $null,
+    [Nullable[bool]]$AllowLan = $null,
+    [switch]$AllowLanDns53,
+    [string[]]$ExtraAllowedIp = @(),
+    [switch]$Json
+)
+
+$ErrorActionPreference = 'Stop'
+$localClientFile = Join-Path $PSScriptRoot 'client.local.json'
+if (Test-Path -LiteralPath $localClientFile -PathType Leaf) {
+    $localClient = Get-Content -LiteralPath $localClientFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($key in @('MihomoConfig', 'TunAlias', 'ClashExe', 'CageExe')) {
+        $entry = $localClient.PSObject.Properties[$key]
+        if ($entry -and !$PSBoundParameters.ContainsKey($key)) {
+            if ($entry.Value -isnot [string]) { throw "client.local.json: $key must be a string." }
+            Set-Variable -Name $key -Value $entry.Value
+            $PSBoundParameters[$key] = $entry.Value
+        }
+    }
+}
+$script:ExplicitClashExe = $PSBoundParameters.ContainsKey('ClashExe')
+$script:ExplicitCageExe = $PSBoundParameters.ContainsKey('CageExe')
+if ($MihomoConfig) {
+    if (!$script:ExplicitClashExe -or [string]::IsNullOrWhiteSpace($ClashExe)) {
+        throw 'MihomoConfig requires ClashExe pointing to the running Mihomo core.'
+    }
+    $configFile = Get-Item -LiteralPath $MihomoConfig
+    if ($configFile.PSIsContainer) { throw 'MihomoConfig must point to the active YAML file.' }
+    $MihomoConfig = $configFile.FullName
+}
+$script:SettingsPath = Join-Path $PSScriptRoot 'settings.json'
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run this script in an administrator PowerShell.'
+}
+
+Add-Type -Path (Join-Path $PSScriptRoot 'KillSwitch.cs')
+
+if ($Status) {
+    if ([ClashKillSwitch]::IsActive()) { 'ACTIVE' } else { 'OFF' }
+    return
+}
+
+if ($AuditSublayers) {
+    $items = [ClashKillSwitch]::AuditHighWeightSublayers([ClashKillSwitch]::SwitchSublayerWeight)
+    if ($Json) { $items | ConvertTo-Json -Depth 4 } else { $items | Format-Table Name, Weight, IsKnownGuard, HardPermitCount, SoftPermitCount, BlockCount -AutoSize }
+    return
+}
+
+function Enter-NamedMutex([string]$Name, [string]$BusyMessage) {
+    $namedMutex = [Threading.Mutex]::new($false, $Name)
+    $owned = $false
+    try {
+        try { $owned = $namedMutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $owned = $true }
+        if (!$owned) { throw $BusyMessage }
+        return $namedMutex
+    } catch {
+        $namedMutex.Dispose()
+        throw
+    }
+}
+
+function Exit-NamedMutex([Threading.Mutex]$NamedMutex) {
+    if ($null -eq $NamedMutex) { return }
+    try { $NamedMutex.ReleaseMutex() } finally { $NamedMutex.Dispose() }
+}
+
+function Get-DefaultKillSwitchSettings {
+    [ordered]@{
+        PinUpstreamIps    = $true
+        PacketLayerLock   = $true
+        BlockPhysicalIpv6 = $true
+        AllowLan          = $false
+        BlockLanDns53     = $true
+        ExtraAllowedIps   = @()
+    }
+}
+
+function Get-KillSwitchSettings {
+    $defaults = Get-DefaultKillSwitchSettings
+    if (![string]::IsNullOrWhiteSpace($script:SettingsPath) -and (Test-Path -LiteralPath $script:SettingsPath)) {
+        try {
+            $raw = Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8
+            if (![string]::IsNullOrWhiteSpace($raw)) {
+                $parsed = $raw | ConvertFrom-Json
+                foreach ($key in @('PinUpstreamIps', 'PacketLayerLock', 'BlockPhysicalIpv6', 'AllowLan', 'BlockLanDns53')) {
+                    if ($null -ne $parsed.$key) { $defaults[$key] = [bool]$parsed.$key }
+                }
+                if ($null -ne $parsed.ExtraAllowedIps) {
+                    $defaults.ExtraAllowedIps = @($parsed.ExtraAllowedIps | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+                }
+            }
+        } catch {
+            # Ignore corrupt user preferences and fall back cleanly to strongest defaults.
+        }
+    }
+    return $defaults
+}
+
+function Save-KillSwitchSettings([hashtable]$Settings) {
+    if ([string]::IsNullOrWhiteSpace($script:SettingsPath)) { return }
+    # Never persist dynamically resolved public proxy IPs here; only booleans and explicit user entries.
+    $payload = [ordered]@{
+        PinUpstreamIps    = [bool]$Settings.PinUpstreamIps
+        PacketLayerLock   = ([bool]$Settings.PacketLayerLock -and [bool]$Settings.PinUpstreamIps)
+        BlockPhysicalIpv6 = [bool]$Settings.BlockPhysicalIpv6
+        AllowLan          = [bool]$Settings.AllowLan
+        BlockLanDns53     = [bool]$Settings.BlockLanDns53
+        ExtraAllowedIps   = @($Settings.ExtraAllowedIps | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
+    }
+    $payload | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+}
+
+function Resolve-EffectiveSettings {
+    $s = Get-KillSwitchSettings
+    if ($null -ne $PinUpstream) { $s.PinUpstreamIps = [bool]$PinUpstream }
+    if ($null -ne $PacketFallback) { $s.PacketLayerLock = [bool]$PacketFallback }
+    if ($null -ne $BlockPhysicalIpv6) { $s.BlockPhysicalIpv6 = [bool]$BlockPhysicalIpv6 }
+    if ($null -ne $AllowLan) { $s.AllowLan = [bool]$AllowLan }
+    if ($AllowLanDns53) { $s.BlockLanDns53 = $false }
+    if ($ExtraAllowedIp -and $ExtraAllowedIp.Count -gt 0) {
+        $s.ExtraAllowedIps = @(@($s.ExtraAllowedIps) + @($ExtraAllowedIp) | Where-Object { ![string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    }
+    if (!$s.PinUpstreamIps) { $s.PacketLayerLock = $false }
+    return $s
+}
+
+function Get-ClashAppDataDir {
+    $candidates = @(
+        (Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'),
+        (Join-Path $env:APPDATA 'clash-verge')
+    )
+    foreach ($dir in $candidates) {
+        if (Test-Path -LiteralPath $dir) { return $dir }
+    }
+    return $null
+}
+
+function Resolve-MihomoPipeName {
+    $pipes = @([System.IO.Directory]::GetFiles('\\.\pipe\') |
+        ForEach-Object { $_ -replace '^\\\\\.\\pipe\\', '' } |
+        Where-Object { $_ -like '*verge-mihomo*' })
+    $appDir = Get-ClashAppDataDir
+    if ($appDir) {
+        $yamlPath = Join-Path $appDir 'clash-verge.yaml'
+        if (Test-Path -LiteralPath $yamlPath) {
+            foreach ($line in (Get-Content -LiteralPath $yamlPath -TotalCount 40 -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                if ($line -match '^\s*external-controller-pipe:\s*[''"]?(?:\\\\\.\\pipe\\)?([^\s''"]+)[''"]?\s*$') {
+                    $configured = $Matches[1]
+                    if ($pipes.Count -eq 0 -or ($pipes -contains $configured)) { return $configured }
+                }
+            }
+        }
+    }
+    $production = @($pipes | Where-Object { $_ -like 'verge-mihomo-production-*' })
+    if ($production.Count -eq 1) { return $production[0] }
+    if ($pipes.Count -eq 1) { return $pipes[0] }
+    if ($pipes.Count -gt 1) { throw 'Multiple Verge controllers found. Specify the active MihomoConfig and ClashExe.' }
+    return $null
+}
+
+function Get-MihomoClientContext {
+    if (!$MihomoConfig) {
+        $directory = Get-ClashAppDataDir
+        if (!$directory) { throw 'Verge configuration not found. Set MihomoConfig and ClashExe for portable installs or other clients.' }
+        return @{
+            Directory = $directory
+            Config = Join-Path $directory 'clash-verge.yaml'
+            Pipe = Resolve-MihomoPipeName
+        }
+    }
+
+    $client = @{ Directory = Split-Path -Parent $MihomoConfig; Config = $MihomoConfig }
+    $values = @{}
+    foreach ($line in (Get-Content -LiteralPath $MihomoConfig -Encoding UTF8)) {
+        if ($line -match '^(external-controller(?:-pipe)?|secret):\s*(.*)$') {
+            $values[$Matches[1]] = Unquote-YamlScalar $Matches[2]
+        }
+    }
+    if ($values.'external-controller-pipe') {
+        $pipeName = $values.'external-controller-pipe' -replace '^\\\\\.\\pipe\\', ''
+        if ($pipeName -notmatch '^[A-Za-z0-9_.-]+$') { throw 'Invalid local Mihomo named pipe.' }
+        $client.Pipe = $pipeName
+        return $client
+    }
+
+    $address = $values.'external-controller'
+    if ($address -notmatch '^(127\.0\.0\.1|\[::1\]):(\d{1,5})$' -or [int]$Matches[2] -lt 1 -or [int]$Matches[2] -gt 65535) {
+        throw 'Configure a local Mihomo controller at 127.0.0.1:PORT or [::1]:PORT, or specify a local named pipe.'
+    }
+    $ip = $Matches[1].Trim('[', ']')
+    $port = [int]$Matches[2]
+    $corePath = (Get-Item -LiteralPath $ClashExe).FullName
+    $listeners = @(Get-NetTCPConnection -LocalAddress $ip -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+    $owners = @($listeners | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($owners.Count -ne 1 -or (Get-Process -Id $owners[0] -ErrorAction SilentlyContinue).Path -ine $corePath) {
+        throw 'The local controller is not owned by the configured Mihomo executable.'
+    }
+    $client.Http = "http://$address"
+    $client.Secret = $values.secret
+    return $client
+}
+
+function Find-BytePattern([byte[]]$Buffer, [int]$Start, [byte[]]$Pattern) {
+    $limit = $Buffer.Length - $Pattern.Length
+    for ($i = $Start; $i -le $limit; $i++) {
+        $match = $true
+        for ($j = 0; $j -lt $Pattern.Length; $j++) {
+            if ($Buffer[$i + $j] -ne $Pattern[$j]) { $match = $false; break }
+        }
+        if ($match) { return $i }
+    }
+    return -1
+}
+
+function ConvertFrom-HttpResponseBytes([byte[]]$Bytes) {
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return '' }
+    $crlf2 = [byte[]]@(13, 10, 13, 10)
+    $crlf = [byte[]]@(13, 10)
+    $sepIdx = Find-BytePattern $Bytes 0 $crlf2
+    if ($sepIdx -lt 0) { return '' }
+    $headerText = [System.Text.Encoding]::ASCII.GetString($Bytes, 0, $sepIdx)
+    if ($headerText -notmatch '^HTTP/1\.[01] 200\b') { throw 'Mihomo controller did not return HTTP 200.' }
+    $bodyStart = $sepIdx + 4
+    if ($headerText -notmatch '(?im)^Transfer-Encoding:\s*chunked\b') {
+        return [System.Text.Encoding]::UTF8.GetString($Bytes, $bodyStart, $Bytes.Length - $bodyStart)
+    }
+    $outMs = [System.IO.MemoryStream]::new()
+    try {
+        $pos = $bodyStart
+        while ($pos -lt $Bytes.Length) {
+            $lineEnd = Find-BytePattern $Bytes $pos $crlf
+            if ($lineEnd -lt 0) { break }
+            $hexLen = ([System.Text.Encoding]::ASCII.GetString($Bytes, $pos, $lineEnd - $pos).Split(';')[0]).Trim()
+            if ([string]::IsNullOrEmpty($hexLen)) { break }
+            $chunkLen = [Convert]::ToInt32($hexLen, 16)
+            $pos = $lineEnd + 2
+            if ($chunkLen -le 0) { break }
+            $available = [Math]::Min($chunkLen, $Bytes.Length - $pos)
+            if ($available -gt 0) { $outMs.Write($Bytes, $pos, $available) }
+            $pos += $chunkLen + 2
+        }
+        return [System.Text.Encoding]::UTF8.GetString($outMs.ToArray())
+    } finally {
+        $outMs.Dispose()
+    }
+}
+
+function Invoke-MihomoPipeGet([string]$PipeName, [string]$ApiPath) {
+    $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $PipeName,
+        [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+    $ms = [System.IO.MemoryStream]::new()
+    try {
+        $pipe.Connect(2500)
+        $req = [System.Text.Encoding]::ASCII.GetBytes("GET $ApiPath HTTP/1.0`r`nHost: localhost`r`nConnection: close`r`n`r`n")
+        $write = $pipe.WriteAsync($req, 0, $req.Length)
+        if (!$write.Wait(2500)) { throw 'Mihomo controller write timed out.' }
+        $buf = New-Object byte[] 8192
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $read = $pipe.ReadAsync($buf, 0, $buf.Length)
+            if (!$read.Wait([Math]::Max(0, 3000 - [int]$deadline.ElapsedMilliseconds))) {
+                throw 'Mihomo controller response timed out.'
+            }
+            $n = $read.Result
+            if ($n -le 0) { break }
+            $ms.Write($buf, 0, $n)
+            if ($ms.Length -gt 8MB) { throw 'Mihomo controller response is too large.' }
+        }
+        return (ConvertFrom-HttpResponseBytes $ms.ToArray())
+    } finally {
+        $pipe.Dispose()
+        $ms.Dispose()
+    }
+}
+
+function Invoke-LocalMihomoGet([hashtable]$Client, [string]$ApiPath) {
+    if ($Client.Pipe) { return Invoke-MihomoPipeGet $Client.Pipe $ApiPath }
+    if (!$Client.Http) { throw 'No local Mihomo controller found.' }
+    $request = [Net.HttpWebRequest]::Create("$($Client.Http)$ApiPath")
+    $request.Proxy = $null
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 2500
+    $request.ReadWriteTimeout = 2500
+    if ($Client.Secret) { $request.Headers['Authorization'] = "Bearer $($Client.Secret)" }
+    $response = $request.GetResponse()
+    try {
+        if ([int]$response.StatusCode -ne 200) { throw 'Mihomo controller did not return HTTP 200.' }
+        $stream = $response.GetResponseStream()
+        $reader = [IO.StreamReader]::new($stream)
+        try {
+            $buffer = New-Object char[] 8192
+            $body = [Text.StringBuilder]::new()
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while (($count = $reader.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                [void]$body.Append($buffer, 0, $count)
+                if ($body.Length -gt 8MB -or $clock.ElapsedMilliseconds -gt 4000) {
+                    throw 'Mihomo controller response exceeds the size or time limit.'
+                }
+            }
+            return $body.ToString()
+        } finally { $reader.Dispose() }
+    } finally { $response.Dispose() }
+}
+
+function Unquote-YamlScalar([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+    $s = $Raw.Trim()
+    if ($s.StartsWith("'") -and $s.Length -ge 2) {
+        $end = $s.IndexOf("'", 1)
+        if ($end -ge 1) { return $s.Substring(1, $end - 1).Trim() }
+    } elseif ($s.StartsWith('"') -and $s.Length -ge 2) {
+        $end = $s.IndexOf('"', 1)
+        if ($end -ge 1) { return $s.Substring(1, $end - 1).Trim() }
+    }
+    $hashIdx = $s.IndexOf(' #')
+    if ($hashIdx -gt 0) { $s = $s.Substring(0, $hashIdx).Trim() }
+    return $s
+}
+
+function Get-YamlProxyServers([string[]]$YamlPaths, [string[]]$TargetNodeNames) {
+    $targetSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($n in $TargetNodeNames) { if (![string]::IsNullOrWhiteSpace($n)) { [void]$targetSet.Add($n) } }
+    $servers = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ($targetSet.Count -eq 0) { return @() }
+
+    foreach ($path in $YamlPaths) {
+        if ([string]::IsNullOrWhiteSpace($path) -or !(Test-Path -LiteralPath $path)) { continue }
+        $lines = Get-Content -LiteralPath $path -Encoding UTF8 -ErrorAction SilentlyContinue
+        if (!$lines) { continue }
+        $inProxiesSection = $false
+        $itemDashIndent = -1
+        $curName = ''
+        $curServer = ''
+
+        $flushItem = {
+            if (![string]::IsNullOrWhiteSpace($curName) -and $targetSet.Contains($curName) -and ![string]::IsNullOrWhiteSpace($curServer)) {
+                [void]$servers.Add($curServer)
+            }
+        }
+
+        foreach ($line in $lines) {
+            if ($line -match '^([a-zA-Z0-9_-]+):\s*(?:#.*)?$') {
+                & $flushItem
+                $curName = ''; $curServer = ''; $itemDashIndent = -1
+                $inProxiesSection = ($Matches[1] -eq 'proxies')
+                continue
+            }
+            if (!$inProxiesSection) { continue }
+            if ([string]::IsNullOrWhiteSpace($line) -or $line -match '^\s*#') { continue }
+
+            # Measure leading spaces for list-item boundary tracking.
+            if ($line -match '^(\s*)-\s+(.*)$') {
+                $indent = $Matches[1].Length
+                $rest = $Matches[2]
+                if ($itemDashIndent -lt 0 -or $indent -eq $itemDashIndent) {
+                    $itemDashIndent = $indent
+                    & $flushItem
+                    $curName = ''; $curServer = ''
+                    if ($rest -match '^\{(.+)\}\s*(?:#.*)?$') {
+                        $flow = $Matches[1]
+                        if ($flow -match '(?:^|,)\s*name:\s*[''"]?([^,''"}]+?)[''"]?(?:\s*,|\s*$)') { $curName = $Matches[1].Trim() }
+                        if ($flow -match '(?:^|,)\s*server:\s*[''"]?([^,''"}]+?)[''"]?(?:\s*,|\s*$)') { $curServer = $Matches[1].Trim() }
+                        & $flushItem
+                        $curName = ''; $curServer = ''
+                    } elseif ($rest -match '^name:\s*(.+)$') {
+                        $curName = Unquote-YamlScalar $Matches[1]
+                    } elseif ($rest -match '^server:\s*(.+)$') {
+                        $curServer = Unquote-YamlScalar $Matches[1]
+                    }
+                }
+                continue
+            }
+
+            if ($itemDashIndent -ge 0 -and $line -match '^(\s*)(name|server):\s*(.+)$') {
+                $keyIndent = $Matches[1].Length
+                # Accept direct properties of the proxy mapping (skip deeper nested blocks).
+                if ($keyIndent -le ($itemDashIndent + 4)) {
+                    if ($Matches[2] -eq 'name') { $curName = Unquote-YamlScalar $Matches[3] }
+                    elseif ($Matches[2] -eq 'server') { $curServer = Unquote-YamlScalar $Matches[3] }
+                }
+            }
+        }
+        & $flushItem
+    }
+    return @($servers)
+}
+
+function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string]$RequiredTun) {
+    $result = [ordered]@{
+        Success         = $false
+        LeafNodes       = @()
+        Hosts           = @()
+        Ips             = @()
+        MaskedSummary   = 'Unresolved'
+        Error           = ''
+        DirectDetected  = $false
+    }
+
+    $client = Get-MihomoClientContext
+    $appDir = $client.Directory
+    $leafNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+
+    if ($client.Pipe -or $client.Http) {
+        try {
+            $cfgRaw = Invoke-LocalMihomoGet $client '/configs'
+            if (![string]::IsNullOrWhiteSpace($cfgRaw)) {
+                $cfgJson = $cfgRaw | ConvertFrom-Json
+                if ($RequiredTun) { Assert-MihomoTun $cfgJson $RequiredTun }
+                if ($cfgJson.mode -and "$($cfgJson.mode)".ToLowerInvariant() -eq 'direct') {
+                    $result.DirectDetected = $true
+                    $result.Error = 'Mihomo is currently in DIRECT mode; select a fixed proxy in GLOBAL mode first.'
+                    $result.MaskedSummary = "Unavailable ($($result.Error))"
+                    return $result
+                }
+                if ($MihomoConfig -and $cfgJson.mode -ne 'global') {
+                    throw 'The generic profile requires GLOBAL mode and a fixed proxy.'
+                }
+            } elseif ($MihomoConfig) {
+                throw 'The controller did not report its current mode.'
+            }
+
+            $raw = Invoke-LocalMihomoGet $client '/proxies'
+            $json = $raw | ConvertFrom-Json
+            $proxyMap = @{}
+            foreach ($prop in $json.proxies.PSObject.Properties) {
+                $proxyMap[$prop.Name] = $prop.Value
+            }
+
+            $groupTypes = @('Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay')
+            $ignoredLeaves = @('DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE')
+            $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $queue = [System.Collections.Generic.Queue[string]]::new()
+            $queue.Enqueue('GLOBAL')
+
+            while ($queue.Count -gt 0) {
+                $name = $queue.Dequeue()
+                if ([string]::IsNullOrWhiteSpace($name) -or !$visited.Add($name)) { continue }
+                if ($ignoredLeaves -contains $name.ToUpperInvariant()) {
+                    $result.DirectDetected = $true
+                    continue
+                }
+                $node = $proxyMap[$name]
+                if ($null -eq $node) {
+                    if ($MihomoConfig) { throw 'A selected proxy was missing from the controller response.' }
+                    continue
+                }
+
+                if (![string]::IsNullOrWhiteSpace($node.'dialer-proxy')) {
+                    $queue.Enqueue($node.'dialer-proxy')
+                }
+
+                if ($groupTypes -contains $node.type) {
+                    if ($MihomoConfig -and ($node.type -ne 'Selector' -or !$node.now)) {
+                        throw 'The generic profile requires a fixed proxy; automatic groups are not supported.'
+                    }
+                    if (![string]::IsNullOrWhiteSpace($node.now)) {
+                        $queue.Enqueue($node.now)
+                    } elseif ($node.type -eq 'LoadBalance' -or $node.type -eq 'Relay') {
+                        foreach ($child in @($node.all)) { $queue.Enqueue($child) }
+                    }
+                    continue
+                }
+
+                # Only direct-dialing nodes (no dialer-proxy) touch the physical NIC directly.
+                if ([string]::IsNullOrWhiteSpace($node.'dialer-proxy')) {
+                    [void]$leafNames.Add($name)
+                }
+            }
+        } catch {
+            $result.Error = "Controller query failed: $($_.Exception.Message)"
+        }
+    } else {
+        $result.Error = 'Local Mihomo controller not found.'
+    }
+    if ($MihomoConfig -and ($result.Error -or $result.DirectDetected -or $leafNames.Count -ne 1)) {
+        if (!$result.Error) { $result.Error = 'The active selection does not resolve to one fixed proxy upstream.' }
+        return $result
+    }
+
+    $yamlFiles = [System.Collections.Generic.List[string]]::new()
+    if ($appDir) {
+        $mainFiles = if ($MihomoConfig) { @($client.Config) } else { @($client.Config, (Join-Path $appDir 'config.yaml')) }
+        foreach ($p in $mainFiles) {
+            if (Test-Path -LiteralPath $p) { $yamlFiles.Add($p) }
+        }
+        $providersDir = Join-Path $appDir 'proxy_providers'
+        if (Test-Path -LiteralPath $providersDir) {
+            Get-ChildItem -LiteralPath $providersDir -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in @('.yaml', '.yml') } |
+                ForEach-Object { $yamlFiles.Add($_.FullName) }
+        }
+    }
+
+    $hosts = Get-YamlProxyServers $yamlFiles.ToArray() @($leafNames)
+    $ipSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($h in $hosts) {
+        $parsedIp = $null
+        if ([Net.IPAddress]::TryParse($h, [ref]$parsedIp)) {
+            [void]$ipSet.Add($parsedIp.IPAddressToString)
+        } else {
+            try {
+                [Net.Dns]::GetHostAddresses($h) | ForEach-Object { [void]$ipSet.Add($_.IPAddressToString) }
+            } catch {}
+        }
+    }
+    foreach ($extra in @($ExtraIps)) {
+        if (![string]::IsNullOrWhiteSpace($extra)) { [void]$ipSet.Add($extra.Trim()) }
+    }
+
+    $filteredIps = @($ipSet | Where-Object {
+        if (!$ExcludeIpv6) { return $true }
+        $base = ($_ -split '/')[0]
+        $addr = $null
+        if ([Net.IPAddress]::TryParse($base, [ref]$addr)) {
+            return ($addr.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork)
+        }
+        return $true
+    })
+
+    $result.LeafNodes = @($leafNames)
+    $result.Hosts = @($hosts)
+    $result.Ips = @($filteredIps)
+    $v4Count = @($filteredIps | Where-Object { $_ -notmatch ':' }).Count
+    $v6Count = @($filteredIps | Where-Object { $_ -match ':' }).Count
+
+    if ($filteredIps.Count -gt 0) {
+        $result.Success = $true
+        $result.MaskedSummary = "Locked $($hosts.Count) host(s) -> $v4Count IPv4 / $v6Count IPv6 (IPs not logged)"
+    } else {
+        if ([string]::IsNullOrEmpty($result.Error)) {
+            $result.Error = if ($result.DirectDetected -and $leafNames.Count -eq 0) {
+                'Active GLOBAL outbound resolves to DIRECT/pass instead of a proxy node.'
+            } else {
+                'No proxy upstream server IPs could be resolved from Clash config.'
+            }
+        }
+        $result.MaskedSummary = "Unavailable ($($result.Error))"
+    }
+    return $result
+}
+
+function Assert-MihomoTun($Config, [string]$ExpectedAdapter) {
+    if (!$Config.tun.enable -or $Config.tun.device -ine $ExpectedAdapter) {
+        throw "The active Mihomo controller does not report an enabled TUN named '$ExpectedAdapter'."
+    }
+}
+
+function Get-PhysicalDhcpServerIps([uint32]$TunIfIndex) {
+    $ips = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($cfg in (Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex -ne $TunIfIndex })) {
+        if ($cfg.IPv4DefaultGateway -and $cfg.IPv4DefaultGateway.NextHop) {
+            $gw = $cfg.IPv4DefaultGateway.NextHop
+            if ($gw -ne '0.0.0.0') { [void]$ips.Add($gw) }
+        }
+    }
+    foreach ($nic in (Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled = True' -ErrorAction SilentlyContinue)) {
+        if ($nic.InterfaceIndex -eq $TunIfIndex) { continue }
+        if ($nic.DHCPServer) { [void]$ips.Add($nic.DHCPServer) }
+    }
+    return @($ips)
+}
+
+function Get-DiscoveredProxyExecutables {
+    $targets = [System.Collections.Generic.List[string]]::new()
+    if ($script:ExplicitClashExe) {
+        if (![string]::IsNullOrWhiteSpace($ClashExe)) { $targets.Add($ClashExe) }
+    } else {
+        $programFilesDir = if (![string]::IsNullOrWhiteSpace($ClashExe)) {
+            Split-Path -Path $ClashExe -Parent
+        } else {
+            Join-Path $env:ProgramFiles 'Clash Verge'
+        }
+        $serviceDir = Join-Path $env:ProgramData 'clash-verge-service\cores'
+        foreach ($candidate in @(
+            $ClashExe,
+            (Join-Path $programFilesDir 'verge-mihomo-alpha.exe'),
+            (Join-Path $serviceDir 'verge-mihomo.exe'),
+            (Join-Path $serviceDir 'verge-mihomo-alpha.exe')
+        )) {
+            if (![string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
+                $targets.Add($candidate)
+            }
+        }
+    }
+    if ($script:ExplicitCageExe) {
+        if (![string]::IsNullOrWhiteSpace($CageExe)) { $targets.Add($CageExe) }
+    } elseif (!$MihomoConfig -and ![string]::IsNullOrWhiteSpace($CageExe) -and (Test-Path -LiteralPath $CageExe)) {
+        $targets.Add($CageExe)
+    }
+
+    $executables = @($targets | ForEach-Object {
+        $item = Get-Item -LiteralPath $_
+        if ($item.PSIsContainer -or $item.Name -notmatch '^(?:verge-mihomo(?:-alpha)?|mihomo(?:-windows-[\w.-]+)?|clash-meta)\.exe$') {
+            throw "Unexpected proxy executable: $_"
+        }
+        $item.FullName
+    } | Select-Object -Unique)
+    if (!$executables) { throw 'At least one proxy executable must be specified.' }
+    return $executables
+}
+
+function Get-ValidatedTunAdapter {
+    $adapter = Get-NetAdapter -Name $TunAlias -ErrorAction Stop
+    if ($adapter.Status -ne 'Up' -or $adapter.InterfaceDescription -notmatch '^(Meta|Mihomo|Clash|Wintun)') {
+        throw 'Start Clash TUN first and verify the TUN adapter name.'
+    }
+    if (!(Get-NetRoute -InterfaceIndex $adapter.ifIndex -ErrorAction Stop |
+            Where-Object {
+                ($_.AddressFamily -eq 'IPv4' -and $_.DestinationPrefix -in @('0.0.0.0/0', '0.0.0.0/1')) -or
+                ($_.AddressFamily -eq 'IPv6' -and $_.DestinationPrefix -in @('::/0', '::/1'))
+            })) {
+        throw 'The selected TUN does not have a default or split default route.'
+    }
+    return $adapter
+}
+
+function New-KillSwitchOptionsFromSettings([hashtable]$Settings, [uint32]$TunIfIndex) {
+    $opts = [KillSwitchOptions]::new()
+    $opts.PinUpstreamIps = [bool]$Settings.PinUpstreamIps
+    $opts.PacketLayerLock = ([bool]$Settings.PacketLayerLock -and [bool]$Settings.PinUpstreamIps)
+    $opts.BlockPhysicalIpv6 = [bool]$Settings.BlockPhysicalIpv6
+    $opts.AllowLan = [bool]$Settings.AllowLan
+    $opts.BlockLanDns53 = [bool]$Settings.BlockLanDns53
+
+    $upstreamSummary = 'Unpinned (all proxy core destinations allowed)'
+    if ($opts.PinUpstreamIps) {
+        $requiredTun = if ($MihomoConfig) { $TunAlias } else { '' }
+        $res = Get-UpstreamResolution $Settings.ExtraAllowedIps $opts.BlockPhysicalIpv6 $requiredTun
+        if (!$res.Success) {
+            throw "Cannot pin upstream node IPs: $($res.Error)"
+        }
+        $opts.UpstreamIps = [string[]]$res.Ips
+        $upstreamSummary = $res.MaskedSummary
+    } elseif ($MihomoConfig) {
+        $client = Get-MihomoClientContext
+        $running = (Invoke-LocalMihomoGet $client '/configs') | ConvertFrom-Json
+        Assert-MihomoTun $running $TunAlias
+        if ($running.mode -eq 'direct') { throw 'Mihomo is currently in DIRECT mode.' }
+    }
+    $opts.DhcpServerIps = [string[]](Get-PhysicalDhcpServerIps $TunIfIndex)
+
+    return [pscustomobject]@{
+        Options         = $opts
+        UpstreamSummary = $upstreamSummary
+    }
+}
+
+function Get-SublayerAuditSummary {
+    try {
+        $items = @([ClashKillSwitch]::AuditHighWeightSublayers([ClashKillSwitch]::SwitchSublayerWeight))
+        $conflicts = @($items | Where-Object { !$_.IsKnownGuard -and $_.HardPermitCount -gt 0 })
+        $knownGuards = @($items | Where-Object { $_.IsKnownGuard })
+        [pscustomobject]@{
+            Ok             = ($conflicts.Count -eq 0)
+            HighCount      = $items.Count
+            ConflictCount  = $conflicts.Count
+            KnownGuardSeen = ($knownGuards.Count -gt 0)
+            Summary        = if ($conflicts.Count -eq 0) {
+                if ($knownGuards.Count -gt 0) { 'Clean (Claude Guard 0xF100 above; 0 conflicting hard permits)' }
+                else { 'Clean (0 higher hard permits)' }
+            } else {
+                $names = ($conflicts | ForEach-Object { "$($_.Name)(0x$($_.Weight.ToString('X4')))" }) -join ', '
+                "Warning: $($conflicts.Count) higher hard-permit sublayer(s): $names"
+            }
+        }
+    } catch {
+        [pscustomobject]@{ Ok = $false; HighCount = 0; ConflictCount = 0; KnownGuardSeen = $false; Summary = "Audit failed: $($_.Exception.Message)" }
+    }
+}
+
+function Start-Protection([bool]$Validation, [hashtable]$Settings = $null, [int]$PreferredSlot = -1) {
+    if ($null -eq $Settings) { $Settings = Resolve-EffectiveSettings }
+    $adapter = Get-ValidatedTunAdapter
+    $executables = Get-DiscoveredProxyExecutables
+    $built = New-KillSwitchOptionsFromSettings $Settings ([uint32]$adapter.ifIndex)
+    $session = [ClashKillSwitch]::Start(
+        [uint32]$adapter.ifIndex,
+        [string[]]$executables,
+        (Join-Path $env:SystemRoot 'System32\svchost.exe'),
+        $Validation,
+        $built.Options,
+        $PreferredSlot
+    )
+    return [pscustomobject]@{
+        Session         = $session
+        UpstreamSummary = $built.UpstreamSummary
+        Effective       = $Settings
+        TunIfIndex      = [uint32]$adapter.ifIndex
+    }
+}
+
+function Invoke-ProtectionProbe([hashtable]$Settings = $null) {
+    $lock = Enter-NamedMutex 'Global\ClashManualKillSwitch' 'The kill switch is already running.'
+    try {
+        $trace = 'https://www.cloudflare.com/cdn-cgi/trace'
+        function Test-TunHttps {
+            & curl.exe -q -4 --noproxy '*' --connect-timeout 2 --max-time 3 --silent --fail $trace | Out-Null
+            return $LASTEXITCODE
+        }
+        $baseline = Test-TunHttps
+        if ($baseline -ne 0) { throw "Baseline failed ($baseline). Protection was not activated." }
+        $started = Start-Protection $false $Settings -1
+        try {
+            $enabled = Test-TunHttps
+        } finally { $started.Session.Dispose() }
+        $restored = Test-TunHttps
+        "Baseline=$baseline Enabled=$enabled Restored=$restored | $($started.UpstreamSummary)"
+    } finally {
+        Exit-NamedMutex $lock
+    }
+}
+
+if ($Validate) {
+    $effective = Resolve-EffectiveSettings
+    $started = Start-Protection $true $effective -1
+    $started.Session.Dispose()
+    $audit = Get-SublayerAuditSummary
+    Write-Host "VALIDATED: Windows accepted all configured WFP layers and rolled back. Upstream: $($started.UpstreamSummary). Audit: $($audit.Summary)"
+    return
+}
+
+if ($Tray) {
+    $trayMutex = Enter-NamedMutex 'Global\ClashManualKillSwitchTray' 'The kill switch tray is already running.'
+    try {
+        . (Join-Path $PSScriptRoot 'Tray.ps1')
+    } finally {
+        Exit-NamedMutex $trayMutex
+    }
+    return
+}
+
+if ($Probe) {
+    Invoke-ProtectionProbe (Resolve-EffectiveSettings)
+    return
+}
+
+$activeMutex = Enter-NamedMutex 'Global\ClashManualKillSwitch' 'The kill switch is already running.'
+try {
+    $effective = Resolve-EffectiveSettings
+    $started = Start-Protection $false $effective -1
+    $audit = Get-SublayerAuditSummary
+    try {
+        Write-Host "ACTIVE: TUN $TunAlias (if=$($started.TunIfIndex)) | $($started.UpstreamSummary)"
+        Write-Host "Audit: $($audit.Summary)"
+        Write-Host 'Keep this window open. Press Enter or close the window to disable.'
+        [void](Read-Host)
+    } finally {
+        $started.Session.Dispose()
+        Write-Host 'OFF: The temporary WFP session has ended.'
+    }
+} finally {
+    Exit-NamedMutex $activeMutex
+}

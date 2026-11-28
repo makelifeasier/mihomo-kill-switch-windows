@@ -1,0 +1,7 @@
+/settings.json
+/client.local.json
+*.log
+*.etl
+*.pcap*
+*.yaml
+*.yml
