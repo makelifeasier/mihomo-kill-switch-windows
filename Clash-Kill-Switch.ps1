@@ -100,7 +100,7 @@ function Get-KillSwitchSettings {
             if (![string]::IsNullOrWhiteSpace($raw)) {
                 $parsed = $raw | ConvertFrom-Json
                 foreach ($key in @('PinUpstreamIps', 'PacketLayerLock', 'BlockPhysicalIpv6', 'AllowLan', 'BlockLanDns53')) {
-                    if ($null -ne $parsed.$key) { $defaults[$key] = [bool]$parsed.$key }
+                    if ($parsed.$key -is [bool]) { $defaults[$key] = $parsed.$key }
                 }
                 if ($null -ne $parsed.ExtraAllowedIps) {
                     $defaults.ExtraAllowedIps = @($parsed.ExtraAllowedIps | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
@@ -124,7 +124,20 @@ function Save-KillSwitchSettings([hashtable]$Settings) {
         BlockLanDns53     = [bool]$Settings.BlockLanDns53
         ExtraAllowedIps   = @($Settings.ExtraAllowedIps | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
     }
-    $payload | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+    $json = $payload | ConvertTo-Json -Depth 3
+    $path = $script:SettingsPath
+    if ([IO.File]::Exists($path) -and [IO.File]::ReadAllText($path).Trim() -ceq $json.Trim()) { return }
+    $tempPath = Join-Path (Split-Path -Parent $path) ('.settings-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($tempPath, $json, [Text.UTF8Encoding]::new($false))
+        if (![IO.File]::Exists($path)) {
+            try { [IO.File]::Move($tempPath, $path); return }
+            catch [IO.IOException] { if (![IO.File]::Exists($path)) { throw } }
+        }
+        [IO.File]::Replace($tempPath, $path, [NullString]::Value)
+    } finally {
+        [IO.File]::Delete($tempPath)
+    }
 }
 
 function Resolve-EffectiveSettings {

@@ -9,13 +9,17 @@ $state = @{
     ActiveSettings  = $null
     TunIfIndex      = [uint32]0
     TunChanged      = $false
+    LastResult      = '尚无操作记录'
     UpstreamSummary = '点击开启或校验时解析当前固定节点'
     AuditSummary    = (Get-SublayerAuditSummary).Summary
 }
 
+$appName = 'Mihomo 断线保护'
+$appVersion = '1.0.0'
+$clientLabel = if ($MihomoConfig) { '通用 Mihomo 配置' } else { 'Clash Verge Rev' }
 $form = [Windows.Forms.Form]::new()
-$form.Text = 'Clash Kill Switch - 最强防护控制面板'
-$form.ClientSize = [Drawing.Size]::new(540, 476)
+$form.Text = $appName
+$form.ClientSize = [Drawing.Size]::new(610, 456)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -23,117 +27,153 @@ $form.ShowInTaskbar = $false
 $form.KeyPreview = $true
 $form.Font = [Drawing.Font]::new('Microsoft YaHei UI', 9)
 $form.AutoScaleMode = 'Font'
+$form.AccessibleName = $appName
 $detailsTip = [Windows.Forms.ToolTip]::new()
+$appIconPath = Join-Path $PSScriptRoot 'MihomoGuard.ico'
+$appIcon = if (Test-Path -LiteralPath $appIconPath -PathType Leaf) {
+    [Drawing.Icon]::new($appIconPath)
+}
+$form.Icon = if ($appIcon) { $appIcon } else { [Drawing.SystemIcons]::Shield }
 
-# --- Status card ---
+$titleLabel = [Windows.Forms.Label]::new()
+$titleLabel.Text = $appName
+$titleLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 18, [Drawing.FontStyle]::Bold)
+$titleLabel.SetBounds(20, 13, 405, 33)
+$form.Controls.Add($titleLabel)
+$clientInfoLabel = [Windows.Forms.Label]::new()
+$clientInfoLabel.Text = "$clientLabel · TUN $TunAlias"
+$clientInfoLabel.AutoEllipsis = $true
+$clientInfoLabel.ForeColor = [Drawing.SystemColors]::GrayText
+$clientInfoLabel.SetBounds(22, 47, 440, 21)
+$form.Controls.Add($clientInfoLabel)
+$versionLabel = [Windows.Forms.Label]::new()
+$versionLabel.Text = "v$appVersion"
+$versionLabel.ForeColor = [Drawing.SystemColors]::GrayText
+$versionLabel.TextAlign = 'MiddleRight'
+$versionLabel.SetBounds(473, 25, 116, 19)
+$form.Controls.Add($versionLabel)
+
+$tabs = [Windows.Forms.TabControl]::new()
+$tabs.SetBounds(20, 78, 570, 295)
+$homePage = [Windows.Forms.TabPage]::new('保护')
+$optionsPage = [Windows.Forms.TabPage]::new('防护选项')
+$diagnosticsPage = [Windows.Forms.TabPage]::new('诊断')
+foreach ($page in @($homePage, $optionsPage, $diagnosticsPage)) {
+    $page.UseVisualStyleBackColor = $true
+    $tabs.TabPages.Add($page)
+}
+$form.Controls.Add($tabs)
+
 $statusGroup = [Windows.Forms.GroupBox]::new()
-$statusGroup.Text = '当前防护状态'
-$statusGroup.SetBounds(14, 10, 512, 104)
-$form.Controls.Add($statusGroup)
-
+$statusGroup.Text = '当前状态'
+$statusGroup.SetBounds(14, 12, 534, 153)
+$homePage.Controls.Add($statusGroup)
 $statusLabel = [Windows.Forms.Label]::new()
-$statusLabel.Font = [Drawing.Font]::new('Microsoft YaHei UI', 10.5, [Drawing.FontStyle]::Bold)
-$statusLabel.SetBounds(12, 22, 488, 24)
+$statusLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 14, [Drawing.FontStyle]::Bold)
+$statusLabel.SetBounds(16, 24, 502, 30)
 $statusGroup.Controls.Add($statusLabel)
-
+$statusHint = [Windows.Forms.Label]::new()
+$statusHint.SetBounds(17, 61, 500, 41)
+$statusGroup.Controls.Add($statusHint)
 $upstreamLabel = [Windows.Forms.Label]::new()
-$upstreamLabel.SetBounds(12, 48, 488, 22)
+$upstreamLabel.SetBounds(17, 112, 500, 24)
 $statusGroup.Controls.Add($upstreamLabel)
 
-$auditLabel = [Windows.Forms.Label]::new()
-$auditLabel.SetBounds(12, 72, 488, 22)
-$statusGroup.Controls.Add($auditLabel)
-foreach ($label in @($statusLabel, $upstreamLabel, $auditLabel)) {
-    $label.AutoEllipsis = $true
-}
+$toggleBtn = [Windows.Forms.Button]::new()
+$toggleBtn.Font = [Drawing.Font]::new($form.Font, [Drawing.FontStyle]::Bold)
+$toggleBtn.SetBounds(14, 186, 164, 40)
+$homePage.Controls.Add($toggleBtn)
+$applyBtn = [Windows.Forms.Button]::new()
+$applyBtn.SetBounds(199, 186, 164, 40)
+$homePage.Controls.Add($applyBtn)
+$hideBtn = [Windows.Forms.Button]::new()
+$hideBtn.Text = '收起到托盘'
+$hideBtn.SetBounds(384, 186, 164, 40)
+$hideBtn.Add_Click({ $form.Hide() })
+$homePage.Controls.Add($hideBtn)
 
-# --- Feature toggles card ---
-$optsGroup = [Windows.Forms.GroupBox]::new()
-$optsGroup.Text = '防护选项'
-$optsGroup.SetBounds(14, 122, 512, 206)
-$form.Controls.Add($optsGroup)
-
+$optsGroup = [Windows.Forms.Panel]::new()
+$optsGroup.SetBounds(14, 8, 534, 247)
+$optionsPage.Controls.Add($optsGroup)
 $chkPinUpstream = [Windows.Forms.CheckBox]::new()
-$chkPinUpstream.Text = '锁定代理直拨的上游 IP'
+$chkPinUpstream.Text = '限制代理只连接已识别的上游 IP'
 $chkPinUpstream.Checked = [bool]$savedSettings.PinUpstreamIps
-$chkPinUpstream.SetBounds(12, 24, 388, 24)
+$chkPinUpstream.SetBounds(3, 8, 520, 25)
 $optsGroup.Controls.Add($chkPinUpstream)
-
 $chkPacketLayer = [Windows.Forms.CheckBox]::new()
 $chkPacketLayer.Text = '启用传输层和 IP 包层拦截'
 $chkPacketLayer.Checked = ([bool]$savedSettings.PacketLayerLock -and $chkPinUpstream.Checked)
-$chkPacketLayer.SetBounds(12, 52, 388, 24)
+$chkPacketLayer.SetBounds(3, 42, 520, 25)
 $optsGroup.Controls.Add($chkPacketLayer)
-
 $packetHint = [Windows.Forms.Label]::new()
 $packetHint.ForeColor = [Drawing.SystemColors]::GrayText
-$packetHint.Text = '启用包层拦截前，需要先锁定上游 IP。'
-$packetHint.SetBounds(12, 78, 388, 18)
+$packetHint.Text = '传输层和 IP 包层拦截需要锁定上游 IP。'
+$packetHint.SetBounds(23, 71, 498, 20)
 $optsGroup.Controls.Add($packetHint)
-
 $chkBlockIpv6 = [Windows.Forms.CheckBox]::new()
 $chkBlockIpv6.Text = '阻止物理网卡访问公网 IPv6'
 $chkBlockIpv6.Checked = [bool]$savedSettings.BlockPhysicalIpv6
-$chkBlockIpv6.SetBounds(12, 100, 388, 24)
+$chkBlockIpv6.SetBounds(3, 98, 520, 25)
 $optsGroup.Controls.Add($chkBlockIpv6)
-
 $chkAllowLan = [Windows.Forms.CheckBox]::new()
 $chkAllowLan.Text = '允许局域网直连（仍拦截 53 端口 DNS）'
 $chkAllowLan.Checked = [bool]$savedSettings.AllowLan
-$chkAllowLan.SetBounds(12, 128, 388, 24)
+$chkAllowLan.SetBounds(3, 132, 520, 25)
 $optsGroup.Controls.Add($chkAllowLan)
-
 $extraLabel = [Windows.Forms.Label]::new()
-$extraLabel.Text = '额外白名单 IP/CIDR（可选，如 Cage 独立上游，逗号分隔）：'
-$extraLabel.SetBounds(12, 158, 388, 18)
+$extraLabel.Text = '额外放行 IP / CIDR（可选，用逗号或空格分隔）'
+$extraLabel.SetBounds(3, 165, 520, 20)
 $optsGroup.Controls.Add($extraLabel)
-
 $extraBox = [Windows.Forms.TextBox]::new()
 $extraBox.Text = ($savedSettings.ExtraAllowedIps -join ', ')
-$extraBox.SetBounds(14, 177, 484, 22)
+$extraBox.SetBounds(3, 189, 524, 25)
+$extraBox.AccessibleName = '额外放行 IP 或 CIDR'
 $optsGroup.Controls.Add($extraBox)
+$optionsApplyBtn = [Windows.Forms.Button]::new()
+$optionsApplyBtn.Text = '应用更改'
+$optionsApplyBtn.SetBounds(365, 218, 162, 28)
+$optsGroup.Controls.Add($optionsApplyBtn)
 
-# --- Action buttons ---
-$toggleBtn = [Windows.Forms.Button]::new()
-$toggleBtn.SetBounds(14, 338, 160, 34)
-$form.Controls.Add($toggleBtn)
-
-$applyBtn = [Windows.Forms.Button]::new()
-$applyBtn.Text = '应用 / 刷新节点'
-$applyBtn.SetBounds(190, 338, 160, 34)
-$form.Controls.Add($applyBtn)
-
-$hideBtn = [Windows.Forms.Button]::new()
-$hideBtn.Text = '隐藏到托盘'
-$hideBtn.SetBounds(366, 338, 160, 34)
-$hideBtn.Add_Click({ $form.Hide() })
-$form.Controls.Add($hideBtn)
-
+$auditGroup = [Windows.Forms.GroupBox]::new()
+$auditGroup.Text = '规则检查'
+$auditGroup.SetBounds(14, 12, 534, 111)
+$diagnosticsPage.Controls.Add($auditGroup)
+$auditLabel = [Windows.Forms.Label]::new()
+$auditLabel.SetBounds(15, 25, 505, 54)
+$auditGroup.Controls.Add($auditLabel)
+foreach ($label in @($statusLabel, $statusHint, $upstreamLabel, $auditLabel)) {
+    $label.AutoEllipsis = $true
+}
 $validateBtn = [Windows.Forms.Button]::new()
 $validateBtn.Text = '校验规则'
-$validateBtn.SetBounds(14, 382, 160, 32)
-$form.Controls.Add($validateBtn)
-
+$validateBtn.SetBounds(14, 140, 164, 36)
+$diagnosticsPage.Controls.Add($validateBtn)
 $probeBtn = [Windows.Forms.Button]::new()
-$probeBtn.Text = '探活测试'
-$probeBtn.SetBounds(190, 382, 160, 32)
-$form.Controls.Add($probeBtn)
-
+$probeBtn.SetBounds(199, 140, 164, 36)
+$diagnosticsPage.Controls.Add($probeBtn)
 $auditBtn = [Windows.Forms.Button]::new()
-$auditBtn.Text = '刷新子层巡检'
-$auditBtn.SetBounds(366, 382, 160, 32)
-$form.Controls.Add($auditBtn)
+$auditBtn.Text = '刷新规则巡检'
+$auditBtn.SetBounds(384, 140, 164, 36)
+$diagnosticsPage.Controls.Add($auditBtn)
+$copyBtn = [Windows.Forms.Button]::new()
+$copyBtn.Text = '复制诊断信息'
+$copyBtn.SetBounds(14, 200, 164, 32)
+$diagnosticsPage.Controls.Add($copyBtn)
 
 $progressLabel = [Windows.Forms.Label]::new()
-$progressLabel.SetBounds(14, 423, 512, 20)
+$progressLabel.SetBounds(20, 389, 570, 24)
 $progressLabel.AutoEllipsis = $true
-$progressLabel.Visible = $false
+$progressLabel.Text = '就绪'
 $form.Controls.Add($progressLabel)
 $progressBar = [Windows.Forms.ProgressBar]::new()
-$progressBar.SetBounds(14, 445, 512, 16)
+$progressBar.SetBounds(20, 421, 570, 14)
 $progressBar.AccessibleName = '操作进度'
 $progressBar.Visible = $false
 $form.Controls.Add($progressBar)
+$detailsTip.SetToolTip($hideBtn, '收起后，已开启的保护继续运行。')
+$detailsTip.SetToolTip($validateBtn, '让 Windows 校验规则并回滚验证事务。')
+$detailsTip.SetToolTip($probeBtn, '请求 Cloudflare 测试页，检查当前连接。')
+$detailsTip.SetToolTip($copyBtn, '复制状态摘要和最近一次操作结果到剪贴板。')
 function Show-ActionStage([string]$message) {
     $progressLabel.Text = $message
     $detailsTip.SetToolTip($progressLabel, $message)
@@ -148,10 +188,10 @@ $toggleItem = $menu.Items.Add('开启保护')
 $applyItem = $menu.Items.Add('应用 / 刷新节点')
 $probeItem = $menu.Items.Add('探活测试')
 [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
-$exitItem = $menu.Items.Add('退出并撤除全部规则')
+$exitItem = $menu.Items.Add('退出')
 
 $trayIcon = [Windows.Forms.NotifyIcon]::new()
-$trayIcon.Icon = [Drawing.SystemIcons]::Shield
+$trayIcon.Icon = $form.Icon
 $trayIcon.ContextMenuStrip = $menu
 $pendingAction = @{ Pipeline = $null; Async = $null; Kind = $null; Settings = $null }
 
@@ -200,31 +240,45 @@ function Update-TrayState {
     $toggleItem.Enabled = !$busy
     $applyBtn.Enabled = $hasProtection -and !$busy
     $applyItem.Enabled = $applyBtn.Enabled
+    $optionsApplyBtn.Enabled = $dirty -and !$busy
     $validateBtn.Enabled = !$busy
     $probeBtn.Enabled = !$busy
     $probeItem.Enabled = !$busy
     $auditBtn.Enabled = !$busy
     $exitItem.Enabled = !$busy
     $optsGroup.Enabled = !$busy
+    if ($hasProtection -or $busy) {
+        $toggleBtn.FlatStyle = 'Standard'
+        $toggleBtn.UseVisualStyleBackColor = $true
+        $toggleBtn.ForeColor = [Drawing.SystemColors]::ControlText
+    } else {
+        $toggleBtn.FlatStyle = 'Flat'
+        $toggleBtn.FlatAppearance.BorderSize = 0
+        $toggleBtn.UseVisualStyleBackColor = $false
+        $toggleBtn.BackColor = [Drawing.SystemColors]::Highlight
+        $toggleBtn.ForeColor = [Drawing.SystemColors]::HighlightText
+    }
 
     if ($busy) {
-        $statusLabel.Text = '正在处理，请稍候…'
+        $statusLabel.Text = '正在处理'
+        $statusHint.Text = '请等待此操作结束。你仍可以收起窗口。'
         $statusLabel.ForeColor = [Drawing.SystemColors]::ControlText
         $detailsTip.SetToolTip($statusLabel, $statusLabel.Text)
-        $trayIcon.Text = 'Clash Kill Switch | 正在处理'
+        $trayIcon.Text = "$appName · 正在处理"
         return
     }
     if ($null -ne $state.Session) {
         $active = $state.ActiveSettings
         $isStrongest = $active.PinUpstreamIps -and $active.PacketLayerLock -and $active.BlockPhysicalIpv6 -and !$active.AllowLan
-        $statusLabel.Text = if ($state.TunChanged) {
-            "TUN 已变化或断开。恢复后请点「$($applyBtn.Text)」。"
+        $statusLabel.Text = if ($state.TunChanged) { 'TUN 需要刷新' } else { '保护已开启' }
+        $statusHint.Text = if ($state.TunChanged) {
+            "检测到 TUN 断开或重建。恢复后点「$($applyBtn.Text)」重新绑定。"
         } elseif ($dirty) {
-            '保护正使用原设置，点击「应用更改」使新选项生效。'
+            '当前仍使用原设置。点「应用更改」使新选项生效。'
         } elseif ($isStrongest) {
-            '保护状态：最强防护运行中'
+            '上游 IP 锁定、传输层与包层拦截、物理网卡 IPv6 限制均已开启。'
         } else {
-            '保护状态：已开启（自定义防护组合）'
+            '使用自定义防护选项。可以在「防护选项」查看所选配置。'
         }
         $statusLabel.ForeColor = if ($state.TunChanged) {
             [Drawing.Color]::Firebrick
@@ -234,21 +288,33 @@ function Update-TrayState {
             [Drawing.Color]::DarkGreen
         }
         $toggleBtn.Text = '关闭保护'
-        $probeBtn.Text = '当前状态探活'
-        $trayIcon.Text = if ($state.TunChanged) { 'Clash Kill Switch | TUN 已变化，请刷新' } else { 'Clash Kill Switch | 运行中' }
+        $probeBtn.Text = '测试当前连接'
+        $detailsTip.SetToolTip($probeBtn, '通过当前 TUN 请求 Cloudflare，不切换保护规则。')
+        $trayIcon.Text = if ($state.TunChanged) { "$appName · TUN 需要刷新" } else { "$appName · 保护已开启" }
     } else {
-        $statusLabel.Text = '保护未开启。所选选项将在开启时使用。'
+        $statusLabel.Text = '保护未开启'
+        $statusHint.Text = '确认 Mihomo 的 TUN 已开启，再点「开启保护」。'
         $statusLabel.ForeColor = [Drawing.SystemColors]::ControlText
         $toggleBtn.Text = '开启保护'
-        $probeBtn.Text = '探活测试'
-        $trayIcon.Text = 'Clash Kill Switch | 未开启'
+        $probeBtn.Text = '测试开关'
+        $detailsTip.SetToolTip($probeBtn, '通过 Cloudflare 检查开关前、临时开启时和恢复后的连接。')
+        $trayIcon.Text = "$appName · 保护未开启"
     }
     $toggleItem.Text = $toggleBtn.Text
     $probeItem.Text = $probeBtn.Text
-    $upstreamLabel.Text = '上游出口：' + $state.UpstreamSummary
-    $auditLabel.Text = '子层巡检：' + $state.AuditSummary
-    foreach ($label in @($statusLabel, $upstreamLabel, $auditLabel)) {
+    $upstreamLabel.Text = '直拨上游：' + $state.UpstreamSummary
+    $auditLabel.Text = '防火墙子层：' + $state.AuditSummary
+    foreach ($label in @($statusLabel, $statusHint, $upstreamLabel, $auditLabel)) {
         $detailsTip.SetToolTip($label, $label.Text)
+    }
+}
+
+function Save-UiPreferences {
+    try {
+        Save-KillSwitchSettings (Get-UiSelectedSettings)
+    } catch {
+        $progressLabel.ForeColor = [Drawing.Color]::Firebrick
+        Show-ActionStage "设置未保存：$($_.Exception.Message)"
     }
 }
 
@@ -258,7 +324,7 @@ $onOptionChanged = {
     $script:SuppressUiEvents = $true
     try {
         Update-UiDependencies
-        Save-KillSwitchSettings (Get-UiSelectedSettings)
+        Save-UiPreferences
         Update-TrayState
     } finally {
         $script:SuppressUiEvents = $false
@@ -271,7 +337,7 @@ $chkAllowLan.Add_CheckedChanged($onOptionChanged)
 $extraBox.Add_TextChanged({ if (!$script:SuppressUiEvents) { Update-TrayState } })
 $extraBox.Add_Leave({
     if (!$script:SuppressUiEvents -and $null -eq $pendingAction.Pipeline) {
-        Save-KillSwitchSettings (Get-UiSelectedSettings)
+        Save-UiPreferences
         Update-TrayState
     }
 })
@@ -459,7 +525,8 @@ $actionTimer.Add_Tick({
         if ($failure) {
             $progressBar.Visible = $false
             $progressLabel.ForeColor = [Drawing.Color]::Firebrick
-            Show-ActionStage "操作失败：$failure"
+            $state.LastResult = "操作失败：$failure"
+            Show-ActionStage $state.LastResult
         } else {
             $progressBar.Style = 'Continuous'
             $progressBar.Value = $progressBar.Maximum
@@ -471,7 +538,8 @@ $actionTimer.Add_Tick({
                 default { ($result.Message -replace '\r?\n', '  ') }
             }
             if ($result.Warning) { $progressLabel.ForeColor = [Drawing.Color]::DarkOrange }
-            Show-ActionStage $message
+            $state.LastResult = $message
+            Show-ActionStage $state.LastResult
             $progressDismissTimer.Start()
         }
         Update-TrayState
@@ -492,9 +560,10 @@ $toggleBtn.Add_Click($toggleAction)
 $toggleItem.Add_Click($toggleAction)
 $applyBtn.Add_Click($refreshAction)
 $applyItem.Add_Click($refreshAction)
+$optionsApplyBtn.Add_Click($refreshAction)
 $validateBtn.Add_Click({ Queue-UiAction 'Validate' '正在校验规则…' })
 $probeBtn.Add_Click({ Queue-UiAction 'Probe' '正在检查 HTTPS 连通性…' })
-$probeItem.Add_Click({ & $showWindow; Queue-UiAction 'Probe' '正在检查 HTTPS 连通性…' })
+$probeItem.Add_Click({ & $showWindow; $tabs.SelectedTab = $diagnosticsPage; Queue-UiAction 'Probe' '正在检查 HTTPS 连通性…' })
 $auditBtn.Add_Click({ Queue-UiAction 'Audit' '正在读取防火墙子层…' })
 $openItem.Add_Click($showWindow)
 $trayIcon.Add_DoubleClick($showWindow)
@@ -505,7 +574,23 @@ $form.Add_KeyDown({
         $form.Hide()
     }
 })
-$exitItem.Add_Click({ $state.Exiting = $true; $form.Close() })
+$copyBtn.Add_Click({
+    try {
+        $report = @("$appName v$appVersion", $clientLabel, $statusLabel.Text, $upstreamLabel.Text, $auditLabel.Text, $state.LastResult)
+        [Windows.Forms.Clipboard]::SetText(($report -join [Environment]::NewLine))
+        $progressLabel.ForeColor = [Drawing.SystemColors]::ControlText
+        Show-ActionStage '诊断摘要已复制。'
+    } catch {
+        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, $appName, 'OK', 'Warning')
+    }
+})
+$exitItem.Add_Click({
+    if ($state.Session -and [Windows.Forms.MessageBox]::Show(
+            '退出后将撤销本工具的断线保护。确定退出吗？', $appName, 'YesNo', 'Warning',
+            'Button2') -ne 'Yes') { return }
+    $state.Exiting = $true
+    $form.Close()
+})
 $form.Add_FormClosing({
     param($sender, $eventArgs)
     if (!$state.Exiting -and $eventArgs.CloseReason -eq 'UserClosing') {
@@ -531,6 +616,9 @@ $tunTimer.Add_Tick({
     if ($changedNow -ne $state.TunChanged) {
         $state.TunChanged = $changedNow
         Update-TrayState
+        if ($changedNow -and !$form.Visible) {
+            $trayIcon.ShowBalloonTip(4500, $appName, 'TUN 已断开或重建。恢复后打开面板刷新节点。', 'Warning')
+        }
     }
 })
 
@@ -547,6 +635,7 @@ try {
     $tunTimer.Dispose()
     $trayIcon.Visible = $false
     $trayIcon.Dispose()
+    if ($appIcon) { $appIcon.Dispose() }
     $menu.Dispose()
     $detailsTip.Dispose()
     $form.Dispose()
