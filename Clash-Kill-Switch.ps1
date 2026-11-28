@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$TunAlias = 'Meta',
     [string]$ClashExe = "$env:ProgramFiles\Clash Verge\verge-mihomo.exe",
@@ -7,6 +7,7 @@ param(
     [switch]$Validate,
     [switch]$Status,
     [switch]$Tray,
+    [switch]$AutoEnable,
     [switch]$Probe,
     [switch]$AuditSublayers,
     [Nullable[bool]]$PinUpstream = $null,
@@ -157,7 +158,10 @@ function Resolve-EffectiveSettings {
 function Get-ClashAppDataDir {
     $candidates = @(
         (Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'),
-        (Join-Path $env:APPDATA 'clash-verge')
+        (Join-Path $env:APPDATA 'clash-verge'),
+        (Join-Path $env:APPDATA 'mihomo-party'),
+        (Join-Path $env:APPDATA 'FlClash'),
+        (Join-Path $env:APPDATA 'clash-nyanpasu')
     )
     foreach ($dir in $candidates) {
         if (Test-Path -LiteralPath $dir) { return $dir }
@@ -168,15 +172,17 @@ function Get-ClashAppDataDir {
 function Resolve-MihomoPipeName {
     $pipes = @([System.IO.Directory]::GetFiles('\\.\pipe\') |
         ForEach-Object { $_ -replace '^\\\\\.\\pipe\\', '' } |
-        Where-Object { $_ -like '*verge-mihomo*' })
+        Where-Object { $_ -match '(?i)verge-mihomo|mihomo-party|clash-nyanpasu|flclash|mihomo' })
     $appDir = Get-ClashAppDataDir
     if ($appDir) {
-        $yamlPath = Join-Path $appDir 'clash-verge.yaml'
-        if (Test-Path -LiteralPath $yamlPath) {
-            foreach ($line in (Get-Content -LiteralPath $yamlPath -TotalCount 40 -Encoding UTF8 -ErrorAction SilentlyContinue)) {
-                if ($line -match '^\s*external-controller-pipe:\s*[''"]?(?:\\\\\.\\pipe\\)?([^\s''"]+)[''"]?\s*$') {
-                    $configured = $Matches[1]
-                    if ($pipes.Count -eq 0 -or ($pipes -contains $configured)) { return $configured }
+        foreach ($cfgName in @('clash-verge.yaml', 'config.yaml', 'mihomo.yaml')) {
+            $yamlPath = Join-Path $appDir $cfgName
+            if (Test-Path -LiteralPath $yamlPath) {
+                foreach ($line in (Get-Content -LiteralPath $yamlPath -TotalCount 40 -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                    if ($line -match '^\s*external-controller-pipe:\s*[''"]?(?:\\\\\.\\pipe\\)?([^\s''"]+)[''"]?\s*$') {
+                        $configured = $Matches[1]
+                        if ($pipes.Count -eq 0 -or ($pipes -contains $configured)) { return $configured }
+                    }
                 }
             }
         }
@@ -184,7 +190,7 @@ function Resolve-MihomoPipeName {
     $production = @($pipes | Where-Object { $_ -like 'verge-mihomo-production-*' })
     if ($production.Count -eq 1) { return $production[0] }
     if ($pipes.Count -eq 1) { return $pipes[0] }
-    if ($pipes.Count -gt 1) { throw 'Multiple Verge controllers found. Specify the active MihomoConfig and ClashExe.' }
+    if ($pipes.Count -gt 1) { throw 'Multiple Mihomo controllers found. Specify the active MihomoConfig and ClashExe.' }
     return $null
 }
 
@@ -415,6 +421,21 @@ function Get-YamlProxyServers([string[]]$YamlPaths, [string[]]$TargetNodeNames) 
     return @($servers)
 }
 
+function Get-UpstreamIpFingerprint([string[]]$Ips) {
+    $normalized = @($Ips | Where-Object { ![string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.Trim().ToLowerInvariant() } |
+        Sort-Object -Unique)
+    $joined = $normalized -join "`n"
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($joined)
+        $hash = $sha.ComputeHash($bytes)
+        return ([BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string]$RequiredTun) {
     $result = [ordered]@{
         Success         = $false
@@ -424,6 +445,8 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
         MaskedSummary   = 'Unresolved'
         Error           = ''
         DirectDetected  = $false
+        Mode            = ''
+        IpFingerprint   = ''
     }
 
     $client = Get-MihomoClientContext
@@ -433,20 +456,28 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
     if ($client.Pipe -or $client.Http) {
         try {
             $cfgRaw = Invoke-LocalMihomoGet $client '/configs'
-            if (![string]::IsNullOrWhiteSpace($cfgRaw)) {
-                $cfgJson = $cfgRaw | ConvertFrom-Json
-                if ($RequiredTun) { Assert-MihomoTun $cfgJson $RequiredTun }
-                if ($cfgJson.mode -and "$($cfgJson.mode)".ToLowerInvariant() -eq 'direct') {
-                    $result.DirectDetected = $true
-                    $result.Error = 'Mihomo is currently in DIRECT mode; select a fixed proxy in GLOBAL mode first.'
-                    $result.MaskedSummary = "Unavailable ($($result.Error))"
-                    return $result
-                }
-                if ($MihomoConfig -and $cfgJson.mode -ne 'global') {
-                    throw 'The generic profile requires GLOBAL mode and a fixed proxy.'
-                }
-            } elseif ($MihomoConfig) {
-                throw 'The controller did not report its current mode.'
+            if ([string]::IsNullOrWhiteSpace($cfgRaw)) {
+                $result.Error = '控制器未返回当前运行模式（mode），锁定上游 IP 要求处于 GLOBAL 模式。(The controller did not report its current mode; GLOBAL mode is required when upstream IP pinning is enabled.)'
+                $result.MaskedSummary = "Unavailable ($($result.Error))"
+                return $result
+            }
+
+            $cfgJson = $cfgRaw | ConvertFrom-Json
+            if ($RequiredTun) { Assert-MihomoTun $cfgJson $RequiredTun }
+            $mode = if ($null -ne $cfgJson.mode) { "$($cfgJson.mode)".Trim().ToLowerInvariant() } else { '' }
+            $result.Mode = $mode
+
+            if ($mode -eq 'direct') {
+                $result.DirectDetected = $true
+                $result.Error = 'Mihomo 当前处于 DIRECT 模式，与锁定上游 IP（PinUpstreamIps）冲突：Rule/Direct 模式允许直连或按规则分流，无法被 GLOBAL 固定节点 IP 锁定覆盖。请先切回 GLOBAL 模式并选择固定代理节点。(Mihomo is in DIRECT mode, which conflicts with upstream IP pinning because Rule/Direct routing bypasses fixed proxy pinning; switch to GLOBAL mode with a fixed proxy first.)'
+                $result.MaskedSummary = "Unavailable ($($result.Error))"
+                return $result
+            }
+            if ($mode -ne 'global') {
+                $modeLabel = if ([string]::IsNullOrEmpty($mode)) { '<empty>' } else { $mode }
+                $result.Error = "Mihomo 当前处于 '$modeLabel' 模式而非 GLOBAL，与锁定上游 IP（PinUpstreamIps）冲突：Rule/Direct 模式会按规则或直连出站，不遵循 GLOBAL 固定节点解析且直连会被 WFP 拦截。请先切回 GLOBAL 模式并选择固定代理节点。(Current Mihomo mode '$modeLabel' is not 'global'; Rule/Direct mode conflicts with upstream IP pinning because rule/direct outbound bypasses fixed GLOBAL node resolution and direct connections will be blocked.)"
+                $result.MaskedSummary = "Unavailable ($($result.Error))"
+                return $result
             }
 
             $raw = Invoke-LocalMihomoGet $client '/proxies'
@@ -456,7 +487,7 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
                 $proxyMap[$prop.Name] = $prop.Value
             }
 
-            $groupTypes = @('Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay')
+            $groupTypes = @('Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay', 'Smart')
             $ignoredLeaves = @('DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE')
             $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             $queue = [System.Collections.Generic.Queue[string]]::new()
@@ -471,8 +502,7 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
                 }
                 $node = $proxyMap[$name]
                 if ($null -eq $node) {
-                    if ($MihomoConfig) { throw 'A selected proxy was missing from the controller response.' }
-                    continue
+                    throw "所选节点或策略组 '$name' 在控制器响应中缺失，无法确认固定上游链。(Selected proxy or group '$name' was missing from the controller response.)"
                 }
 
                 if (![string]::IsNullOrWhiteSpace($node.'dialer-proxy')) {
@@ -480,14 +510,11 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
                 }
 
                 if ($groupTypes -contains $node.type) {
-                    if ($MihomoConfig -and ($node.type -ne 'Selector' -or !$node.now)) {
-                        throw 'The generic profile requires a fixed proxy; automatic groups are not supported.'
+                    if ($node.type -ne 'Selector' -or [string]::IsNullOrWhiteSpace($node.now)) {
+                        $groupTypeLabel = if ($node.type) { "$($node.type)".Trim() } else { '<unknown>' }
+                        throw "上游策略组 '$name' 类型为 '$groupTypeLabel'（或未选定固定节点），开启上游 IP 锁定时仅支持纯固定 Selector 选择链，不支持 Fallback / URLTest / LoadBalance / Relay / Smart 等自动或复合组。(Group '$name' has type '$groupTypeLabel' or empty selection; upstream IP pinning requires a fixed Selector chain and rejects Fallback/URLTest/LoadBalance/Relay/Smart groups.)"
                     }
-                    if (![string]::IsNullOrWhiteSpace($node.now)) {
-                        $queue.Enqueue($node.now)
-                    } elseif ($node.type -eq 'LoadBalance' -or $node.type -eq 'Relay') {
-                        foreach ($child in @($node.all)) { $queue.Enqueue($child) }
-                    }
+                    $queue.Enqueue($node.now)
                     continue
                 }
 
@@ -502,8 +529,18 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
     } else {
         $result.Error = 'Local Mihomo controller not found.'
     }
-    if ($MihomoConfig -and ($result.Error -or $result.DirectDetected -or $leafNames.Count -ne 1)) {
-        if (!$result.Error) { $result.Error = 'The active selection does not resolve to one fixed proxy upstream.' }
+    if ($result.Error) {
+        $result.MaskedSummary = "Unavailable ($($result.Error))"
+        return $result
+    }
+    if ($result.DirectDetected) {
+        $result.Error = '当前 GLOBAL 选择或代理链解析到 DIRECT/旁路，与锁定上游 IP（PinUpstreamIps）冲突：锁定模式下物理网卡仅放行固定代理上游 IP，Rule/Direct 直连会被拦截。请在 GLOBAL 中选择固定代理节点。(Active GLOBAL selection resolves to DIRECT/bypass, which conflicts with upstream IP pinning because direct outbound is blocked by WFP.)'
+        $result.MaskedSummary = "Unavailable ($($result.Error))"
+        return $result
+    }
+    if ($leafNames.Count -ne 1) {
+        $result.Error = "当前 GLOBAL 未解析出唯一的固定直连上游节点（实际数量：$($leafNames.Count)），请确认 GLOBAL 为纯固定 Selector 链。(The active selection under GLOBAL must resolve to exactly one fixed proxy upstream; resolved count: $($leafNames.Count).)"
+        $result.MaskedSummary = "Unavailable ($($result.Error))"
         return $result
     }
 
@@ -556,6 +593,7 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
 
     if ($filteredIps.Count -gt 0) {
         $result.Success = $true
+        $result.IpFingerprint = Get-UpstreamIpFingerprint $filteredIps
         $result.MaskedSummary = "Locked $($hosts.Count) host(s) -> $v4Count IPv4 / $v6Count IPv6 (IPs not logged)"
     } else {
         if ([string]::IsNullOrEmpty($result.Error)) {
@@ -568,6 +606,51 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
         $result.MaskedSummary = "Unavailable ($($result.Error))"
     }
     return $result
+}
+
+function Test-MihomoControllerDrift([bool]$PinUpstreamIps, [string]$ExpectedIpFingerprint, [string[]]$ExtraIps, [bool]$ExcludeIpv6, [string]$RequiredTun) {
+    if ($PinUpstreamIps) {
+        $res = Get-UpstreamResolution $ExtraIps $ExcludeIpv6 $RequiredTun
+        if (!$res.Success) {
+            $reason = if ($res.DirectDetected -or $res.Mode -eq 'direct') {
+                'Clash 已切换至 DIRECT/直连模式，当前仍由 WFP 锁定阻断直连。请切回 GLOBAL 固定代理节点。'
+            } elseif ($res.Mode -and $res.Mode -ne 'global') {
+                "Clash 模式已变为 $($res.Mode)（非 GLOBAL），与锁定规则冲突。请切回 GLOBAL 或调整选项后应用。"
+            } elseif ($res.Error -match 'Fallback|URLTest|LoadBalance|Relay|Smart|Selector') {
+                'Clash 上游策略链包含自动/复合组（Fallback/URLTest/LoadBalance/Relay/Smart）或非单一固定节点，请切回纯固定 Selector 链。'
+            } else {
+                'Clash 控制器或上游节点解析异常（核心可能重启或配置变更），请检查后点「应用 / 刷新节点」。'
+            }
+            return [pscustomobject]@{ Drifted = $true; Reason = $reason }
+        }
+        if ($ExpectedIpFingerprint -and $res.IpFingerprint -ne $ExpectedIpFingerprint) {
+            return [pscustomobject]@{
+                Drifted = $true
+                Reason  = '当前固定节点出口 IP 已变化（可能已切换节点或域名解析变更），请点「应用 / 刷新节点」更新放行规则。'
+            }
+        }
+        return [pscustomobject]@{ Drifted = $false; Reason = '' }
+    }
+
+    try {
+        $client = Get-MihomoClientContext
+        if (!$client.Pipe -and !$client.Http) {
+            return [pscustomobject]@{ Drifted = $true; Reason = '未检测到本地 Clash 控制器（核心可能已退出或重启）。' }
+        }
+        $cfgRaw = Invoke-LocalMihomoGet $client '/configs'
+        if ([string]::IsNullOrWhiteSpace($cfgRaw)) {
+            return [pscustomobject]@{ Drifted = $true; Reason = 'Clash 控制器未返回当前配置状态。' }
+        }
+        $cfgJson = $cfgRaw | ConvertFrom-Json
+        if ($RequiredTun) { Assert-MihomoTun $cfgJson $RequiredTun }
+        $mode = if ($null -ne $cfgJson.mode) { "$($cfgJson.mode)".Trim().ToLowerInvariant() } else { '' }
+        if ($mode -eq 'direct') {
+            return [pscustomobject]@{ Drifted = $true; Reason = 'Clash 已切换至 DIRECT 直连模式，直连流量可能不受代理节点约束。' }
+        }
+        return [pscustomobject]@{ Drifted = $false; Reason = '' }
+    } catch {
+        return [pscustomobject]@{ Drifted = $true; Reason = '无法读取本地 Clash 控制器状态，请检查代理核心是否运行。' }
+    }
 }
 
 function Assert-MihomoTun($Config, [string]$ExpectedAdapter) {
@@ -606,10 +689,18 @@ function Get-DiscoveredProxyExecutables {
             $ClashExe,
             (Join-Path $programFilesDir 'verge-mihomo-alpha.exe'),
             (Join-Path $serviceDir 'verge-mihomo.exe'),
-            (Join-Path $serviceDir 'verge-mihomo-alpha.exe')
+            (Join-Path $serviceDir 'verge-mihomo-alpha.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\mihomo-party\resources\sidecar\mihomo.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\mihomo-party\resources\sidecar\mihomo-alpha.exe'),
+            (Join-Path $env:ProgramFiles 'Mihomo Party\resources\sidecar\mihomo.exe')
         )) {
             if (![string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
                 $targets.Add($candidate)
+            }
+        }
+        if ($targets.Count -eq 0) {
+            Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(?:verge-mihomo(?:-alpha)?|mihomo(?:-windows-[\w.-]+)?|clash-meta)$' } | ForEach-Object {
+                try { if ($_.Path -and (Test-Path -LiteralPath $_.Path)) { $targets.Add($_.Path) } } catch { }
             }
         }
     }
@@ -645,6 +736,15 @@ function Get-ValidatedTunAdapter {
     return $adapter
 }
 
+function Test-TunReady {
+    try {
+        [void](Get-ValidatedTunAdapter)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function New-KillSwitchOptionsFromSettings([hashtable]$Settings, [uint32]$TunIfIndex) {
     $opts = [KillSwitchOptions]::new()
     $opts.PinUpstreamIps = [bool]$Settings.PinUpstreamIps
@@ -654,6 +754,7 @@ function New-KillSwitchOptionsFromSettings([hashtable]$Settings, [uint32]$TunIfI
     $opts.BlockLanDns53 = [bool]$Settings.BlockLanDns53
 
     $upstreamSummary = 'Unpinned (all proxy core destinations allowed)'
+    $upstreamFingerprint = ''
     if ($opts.PinUpstreamIps) {
         $requiredTun = if ($MihomoConfig) { $TunAlias } else { '' }
         $res = Get-UpstreamResolution $Settings.ExtraAllowedIps $opts.BlockPhysicalIpv6 $requiredTun
@@ -662,6 +763,7 @@ function New-KillSwitchOptionsFromSettings([hashtable]$Settings, [uint32]$TunIfI
         }
         $opts.UpstreamIps = [string[]]$res.Ips
         $upstreamSummary = $res.MaskedSummary
+        $upstreamFingerprint = $res.IpFingerprint
     } elseif ($MihomoConfig) {
         $client = Get-MihomoClientContext
         $running = (Invoke-LocalMihomoGet $client '/configs') | ConvertFrom-Json
@@ -671,8 +773,9 @@ function New-KillSwitchOptionsFromSettings([hashtable]$Settings, [uint32]$TunIfI
     $opts.DhcpServerIps = [string[]](Get-PhysicalDhcpServerIps $TunIfIndex)
 
     return [pscustomobject]@{
-        Options         = $opts
-        UpstreamSummary = $upstreamSummary
+        Options             = $opts
+        UpstreamSummary     = $upstreamSummary
+        UpstreamFingerprint = $upstreamFingerprint
     }
 }
 
@@ -713,10 +816,11 @@ function Start-Protection([bool]$Validation, [hashtable]$Settings = $null, [int]
         $PreferredSlot
     )
     return [pscustomobject]@{
-        Session         = $session
-        UpstreamSummary = $built.UpstreamSummary
-        Effective       = $Settings
-        TunIfIndex      = [uint32]$adapter.ifIndex
+        Session             = $session
+        UpstreamSummary     = $built.UpstreamSummary
+        UpstreamFingerprint = $built.UpstreamFingerprint
+        Effective           = $Settings
+        TunIfIndex          = [uint32]$adapter.ifIndex
     }
 }
 
@@ -753,7 +857,7 @@ if ($Validate) {
 if ($Tray) {
     $trayMutex = Enter-NamedMutex 'Global\ClashManualKillSwitchTray' 'The kill switch tray is already running.'
     try {
-        . (Join-Path $PSScriptRoot 'Tray.ps1')
+        . (Join-Path $PSScriptRoot 'Tray.ps1') -AutoEnable:$AutoEnable
     } finally {
         Exit-NamedMutex $trayMutex
     }

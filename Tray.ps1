@@ -1,25 +1,82 @@
-﻿Add-Type -AssemblyName System.Windows.Forms
+﻿param(
+    [switch]$AutoEnable
+)
+
+Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 
 $savedSettings = Get-KillSwitchSettings
 $state = @{
-    Session         = $null
-    Exiting         = $false
-    ActiveSettings  = $null
-    TunIfIndex      = [uint32]0
-    TunChanged      = $false
-    LastResult      = '尚无操作记录'
-    UpstreamSummary = '点击开启或校验时解析当前固定节点'
-    AuditSummary    = (Get-SublayerAuditSummary).Summary
+    Session               = $null
+    Exiting               = $false
+    ActiveSettings        = $null
+    TunIfIndex            = [uint32]0
+    TunChanged            = $false
+    UpstreamFingerprint   = ''
+    ControllerDrift       = $false
+    ControllerDriftReason = ''
+    ControllerCheckTick   = 0
+    SessionGeneration     = 0
+    LastResult            = '尚无操作记录'
+    UpstreamSummary       = '点击开启或校验时解析当前固定节点'
+    AuditSummary          = (Get-SublayerAuditSummary).Summary
 }
 
 $appName = 'Mihomo 断线保护'
 $appVersion = '1.0.0'
-$clientLabel = if ($MihomoConfig) { '通用 Mihomo 配置' } else { 'Clash Verge Rev' }
+$clientLabel = if ($MihomoConfig) {
+    '通用 Mihomo 配置'
+} elseif (Test-Path -LiteralPath (Join-Path $env:APPDATA 'mihomo-party')) {
+    if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev')) { 'Clash Verge Rev' } else { 'Mihomo Party' }
+} elseif (Test-Path -LiteralPath (Join-Path $env:APPDATA 'FlClash')) {
+    'FlClash'
+} elseif (Test-Path -LiteralPath (Join-Path $env:APPDATA 'clash-nyanpasu')) {
+    'Clash Nyanpasu'
+} else {
+    'Clash Verge Rev / Mihomo'
+}
+$winBg = [Drawing.Color]::FromArgb(243, 243, 243)
+$cardBg = [Drawing.Color]::White
+$cardBorder = [Drawing.Color]::FromArgb(226, 226, 226)
+$btnBorder = [Drawing.Color]::FromArgb(209, 209, 209)
+$btnHover = [Drawing.Color]::FromArgb(245, 245, 245)
+$accentBlue = [Drawing.Color]::FromArgb(0, 103, 192)
+$accentHover = [Drawing.Color]::FromArgb(0, 90, 168)
+$textPrimary = [Drawing.Color]::FromArgb(26, 26, 26)
+$textMuted = [Drawing.Color]::FromArgb(95, 95, 95)
+$okGreen = [Drawing.Color]::FromArgb(15, 123, 15)
+$warnAmber = [Drawing.Color]::FromArgb(157, 93, 0)
+$errRed = [Drawing.Color]::FromArgb(196, 43, 28)
+$idleSlate = [Drawing.Color]::FromArgb(138, 138, 138)
+
+function Set-CardChrome([Windows.Forms.Panel]$panel) {
+    $panel.BackColor = $cardBg
+    $panel.Add_Paint({
+        param($s, $e)
+        $pen = [Drawing.Pen]::new($cardBorder, 1)
+        try { $e.Graphics.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1) }
+        finally { $pen.Dispose() }
+    })
+}
+
+function Set-SecondaryButtonStyle([Windows.Forms.Button]$btn) {
+    $btn.FlatStyle = 'Flat'
+    $btn.UseVisualStyleBackColor = $false
+    $btn.BackColor = $cardBg
+    $btn.ForeColor = $textPrimary
+    $btn.FlatAppearance.BorderSize = 1
+    $btn.FlatAppearance.BorderColor = $btnBorder
+    $btn.FlatAppearance.MouseOverBackColor = $btnHover
+    $btn.FlatAppearance.MouseDownBackColor = [Drawing.Color]::FromArgb(235, 235, 235)
+    $btn.Cursor = [Windows.Forms.Cursors]::Hand
+}
+
 $form = [Windows.Forms.Form]::new()
 $form.Text = $appName
-$form.ClientSize = [Drawing.Size]::new(610, 456)
+$form.ClientSize = [Drawing.Size]::new(620, 526)
+$form.BackColor = $winBg
+$form.ForeColor = $textPrimary
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -35,151 +92,383 @@ $appIcon = if (Test-Path -LiteralPath $appIconPath -PathType Leaf) {
 }
 $form.Icon = if ($appIcon) { $appIcon } else { [Drawing.SystemIcons]::Shield }
 
+$form.Add_HandleCreated({
+    try {
+        if (-not ('Win11DwmHelper' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Win11DwmHelper {
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+}
+'@ -Language CSharp -ErrorAction SilentlyContinue
+        }
+        $pref = 2 # DWMWCP_ROUND
+        [void][Win11DwmHelper]::DwmSetWindowAttribute($form.Handle, 33, [ref]$pref, 4)
+    } catch { }
+})
+
+$headerPanel = [Windows.Forms.Panel]::new()
+$headerPanel.BackColor = $cardBg
+$headerPanel.SetBounds(0, 0, 620, 72)
+$headerPanel.Add_Paint({
+    param($s, $e)
+    $pen = [Drawing.Pen]::new($cardBorder, 1)
+    try { $e.Graphics.DrawLine($pen, 0, $s.Height - 1, $s.Width, $s.Height - 1) }
+    finally { $pen.Dispose() }
+})
+$form.Controls.Add($headerPanel)
+
+function New-ShieldHeaderBitmap {
+    $bmp = [Drawing.Bitmap]::new(72, 72)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.Clear([Drawing.Color]::Transparent)
+        $shieldPts = [Drawing.PointF[]]@(
+            [Drawing.PointF]::new(36, 6),
+            [Drawing.PointF]::new(62, 16),
+            [Drawing.PointF]::new(60, 38),
+            [Drawing.PointF]::new(36, 65),
+            [Drawing.PointF]::new(12, 38),
+            [Drawing.PointF]::new(10, 16)
+        )
+        $path = [Drawing.Drawing2D.GraphicsPath]::new()
+        $path.AddPolygon($shieldPts)
+        $brush = [Drawing.SolidBrush]::new($accentBlue)
+        $g.FillPath($brush, $path)
+        $pen = [Drawing.Pen]::new([Drawing.Color]::White, 5.5)
+        $pen.StartCap = [Drawing.Drawing2D.LineCap]::Round
+        $pen.EndCap = [Drawing.Drawing2D.LineCap]::Round
+        $pen.LineJoin = [Drawing.Drawing2D.LineJoin]::Round
+        $g.DrawLines($pen, [Drawing.PointF[]]@(
+            [Drawing.PointF]::new(24, 36),
+            [Drawing.PointF]::new(33, 45),
+            [Drawing.PointF]::new(49, 27)
+        ))
+        $pen.Dispose(); $brush.Dispose(); $path.Dispose()
+    } finally { $g.Dispose() }
+    return $bmp
+}
+
+$headerIconBmp = New-ShieldHeaderBitmap
+$headerIconBox = [Windows.Forms.PictureBox]::new()
+$headerIconBox.SetBounds(20, 18, 36, 36)
+$headerIconBox.SizeMode = 'Zoom'
+$headerIconBox.Image = $headerIconBmp
+$headerPanel.Controls.Add($headerIconBox)
+
 $titleLabel = [Windows.Forms.Label]::new()
 $titleLabel.Text = $appName
-$titleLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 18, [Drawing.FontStyle]::Bold)
-$titleLabel.SetBounds(20, 13, 405, 33)
-$form.Controls.Add($titleLabel)
+$titleLabel.ForeColor = $textPrimary
+$titleLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 14.5, [Drawing.FontStyle]::Bold)
+$titleLabel.SetBounds(66, 13, 390, 27)
+$headerPanel.Controls.Add($titleLabel)
+
 $clientInfoLabel = [Windows.Forms.Label]::new()
 $clientInfoLabel.Text = "$clientLabel · TUN $TunAlias"
 $clientInfoLabel.AutoEllipsis = $true
-$clientInfoLabel.ForeColor = [Drawing.SystemColors]::GrayText
-$clientInfoLabel.SetBounds(22, 47, 440, 21)
-$form.Controls.Add($clientInfoLabel)
+$clientInfoLabel.ForeColor = $textMuted
+$clientInfoLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.75)
+$clientInfoLabel.SetBounds(67, 42, 420, 19)
+$headerPanel.Controls.Add($clientInfoLabel)
+
 $versionLabel = [Windows.Forms.Label]::new()
 $versionLabel.Text = "v$appVersion"
-$versionLabel.ForeColor = [Drawing.SystemColors]::GrayText
-$versionLabel.TextAlign = 'MiddleRight'
-$versionLabel.SetBounds(473, 25, 116, 19)
-$form.Controls.Add($versionLabel)
+$versionLabel.ForeColor = $textMuted
+$versionLabel.BackColor = [Drawing.Color]::FromArgb(240, 240, 240)
+$versionLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.25)
+$versionLabel.TextAlign = 'MiddleCenter'
+$versionLabel.SetBounds(542, 24, 56, 22)
+$headerPanel.Controls.Add($versionLabel)
 
 $tabs = [Windows.Forms.TabControl]::new()
-$tabs.SetBounds(20, 78, 570, 295)
+$tabs.SetBounds(20, 86, 580, 394)
 $homePage = [Windows.Forms.TabPage]::new('保护')
 $optionsPage = [Windows.Forms.TabPage]::new('防护选项')
 $diagnosticsPage = [Windows.Forms.TabPage]::new('诊断')
 foreach ($page in @($homePage, $optionsPage, $diagnosticsPage)) {
-    $page.UseVisualStyleBackColor = $true
+    $page.BackColor = $winBg
     $tabs.TabPages.Add($page)
 }
 $form.Controls.Add($tabs)
 
-$statusGroup = [Windows.Forms.GroupBox]::new()
-$statusGroup.Text = '当前状态'
-$statusGroup.SetBounds(14, 12, 534, 153)
+$statusGroup = [Windows.Forms.Panel]::new()
+$statusGroup.SetBounds(14, 14, 544, 178)
+Set-CardChrome $statusGroup
 $homePage.Controls.Add($statusGroup)
+
+$statusAccentBar = [Windows.Forms.Panel]::new()
+$statusAccentBar.SetBounds(0, 0, 5, 178)
+$statusAccentBar.BackColor = $idleSlate
+$statusGroup.Controls.Add($statusAccentBar)
+
+$statusCaption = [Windows.Forms.Label]::new()
+$statusCaption.Text = '当前防护状态'
+$statusCaption.ForeColor = $textMuted
+$statusCaption.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.5)
+$statusCaption.SetBounds(20, 14, 200, 18)
+$statusGroup.Controls.Add($statusCaption)
+
 $statusLabel = [Windows.Forms.Label]::new()
-$statusLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 14, [Drawing.FontStyle]::Bold)
-$statusLabel.SetBounds(16, 24, 502, 30)
+$statusLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 13.5, [Drawing.FontStyle]::Bold)
+$statusLabel.SetBounds(18, 35, 510, 28)
 $statusGroup.Controls.Add($statusLabel)
+
 $statusHint = [Windows.Forms.Label]::new()
-$statusHint.SetBounds(17, 61, 500, 41)
+$statusHint.ForeColor = $textMuted
+$statusHint.SetBounds(20, 68, 508, 44)
 $statusGroup.Controls.Add($statusHint)
+
+$statusDivider = [Windows.Forms.Panel]::new()
+$statusDivider.BackColor = $cardBorder
+$statusDivider.SetBounds(20, 120, 506, 1)
+$statusGroup.Controls.Add($statusDivider)
+
 $upstreamLabel = [Windows.Forms.Label]::new()
-$upstreamLabel.SetBounds(17, 112, 500, 24)
+$upstreamLabel.ForeColor = $textPrimary
+$upstreamLabel.SetBounds(20, 130, 508, 36)
 $statusGroup.Controls.Add($upstreamLabel)
 
 $toggleBtn = [Windows.Forms.Button]::new()
 $toggleBtn.Font = [Drawing.Font]::new($form.Font, [Drawing.FontStyle]::Bold)
-$toggleBtn.SetBounds(14, 186, 164, 40)
+$toggleBtn.Cursor = [Windows.Forms.Cursors]::Hand
+$toggleBtn.SetBounds(14, 210, 170, 40)
 $homePage.Controls.Add($toggleBtn)
 $applyBtn = [Windows.Forms.Button]::new()
-$applyBtn.SetBounds(199, 186, 164, 40)
+Set-SecondaryButtonStyle $applyBtn
+$applyBtn.SetBounds(201, 210, 170, 40)
 $homePage.Controls.Add($applyBtn)
 $hideBtn = [Windows.Forms.Button]::new()
 $hideBtn.Text = '收起到托盘'
-$hideBtn.SetBounds(384, 186, 164, 40)
+Set-SecondaryButtonStyle $hideBtn
+$hideBtn.SetBounds(388, 210, 170, 40)
 $hideBtn.Add_Click({ $form.Hide() })
 $homePage.Controls.Add($hideBtn)
 
 $optsGroup = [Windows.Forms.Panel]::new()
-$optsGroup.SetBounds(14, 8, 534, 247)
+$optsGroup.BackColor = $winBg
+$optsGroup.SetBounds(12, 10, 548, 348)
 $optionsPage.Controls.Add($optsGroup)
+
+$coreOptsCard = [Windows.Forms.Panel]::new()
+$coreOptsCard.SetBounds(2, 4, 542, 224)
+Set-CardChrome $coreOptsCard
+$optsGroup.Controls.Add($coreOptsCard)
+
+$coreOptsTitle = [Windows.Forms.Label]::new()
+$coreOptsTitle.Text = '核心防护规则'
+$coreOptsTitle.Font = [Drawing.Font]::new($form.Font.FontFamily, 9, [Drawing.FontStyle]::Bold)
+$coreOptsTitle.ForeColor = $textPrimary
+$coreOptsTitle.SetBounds(14, 10, 200, 20)
+$coreOptsCard.Controls.Add($coreOptsTitle)
+
 $chkPinUpstream = [Windows.Forms.CheckBox]::new()
-$chkPinUpstream.Text = '限制代理只连接已识别的上游 IP'
+$chkPinUpstream.Text = '限制代理只连接已识别的上游 IP（严格模式，要求 GLOBAL 固定节点）'
 $chkPinUpstream.Checked = [bool]$savedSettings.PinUpstreamIps
-$chkPinUpstream.SetBounds(3, 8, 520, 25)
-$optsGroup.Controls.Add($chkPinUpstream)
+$chkPinUpstream.SetBounds(14, 34, 514, 22)
+$coreOptsCard.Controls.Add($chkPinUpstream)
+
 $chkPacketLayer = [Windows.Forms.CheckBox]::new()
 $chkPacketLayer.Text = '启用传输层和 IP 包层拦截'
 $chkPacketLayer.Checked = ([bool]$savedSettings.PacketLayerLock -and $chkPinUpstream.Checked)
-$chkPacketLayer.SetBounds(3, 42, 520, 25)
-$optsGroup.Controls.Add($chkPacketLayer)
+$chkPacketLayer.SetBounds(14, 60, 514, 22)
+$coreOptsCard.Controls.Add($chkPacketLayer)
+
 $packetHint = [Windows.Forms.Label]::new()
-$packetHint.ForeColor = [Drawing.SystemColors]::GrayText
+$packetHint.ForeColor = $textMuted
+$packetHint.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.25)
 $packetHint.Text = '传输层和 IP 包层拦截需要锁定上游 IP。'
-$packetHint.SetBounds(23, 71, 498, 20)
-$optsGroup.Controls.Add($packetHint)
+$packetHint.SetBounds(34, 84, 494, 30)
+$coreOptsCard.Controls.Add($packetHint)
+
 $chkBlockIpv6 = [Windows.Forms.CheckBox]::new()
 $chkBlockIpv6.Text = '阻止物理网卡访问公网 IPv6'
 $chkBlockIpv6.Checked = [bool]$savedSettings.BlockPhysicalIpv6
-$chkBlockIpv6.SetBounds(3, 98, 520, 25)
-$optsGroup.Controls.Add($chkBlockIpv6)
+$chkBlockIpv6.SetBounds(14, 118, 514, 22)
+$coreOptsCard.Controls.Add($chkBlockIpv6)
+
 $chkAllowLan = [Windows.Forms.CheckBox]::new()
 $chkAllowLan.Text = '允许局域网直连（仍拦截 53 端口 DNS）'
 $chkAllowLan.Checked = [bool]$savedSettings.AllowLan
-$chkAllowLan.SetBounds(3, 132, 520, 25)
-$optsGroup.Controls.Add($chkAllowLan)
+$chkAllowLan.SetBounds(14, 144, 514, 22)
+$coreOptsCard.Controls.Add($chkAllowLan)
+
 $extraLabel = [Windows.Forms.Label]::new()
 $extraLabel.Text = '额外放行 IP / CIDR（可选，用逗号或空格分隔）'
-$extraLabel.SetBounds(3, 165, 520, 20)
-$optsGroup.Controls.Add($extraLabel)
+$extraLabel.ForeColor = $textMuted
+$extraLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.5)
+$extraLabel.SetBounds(14, 171, 514, 18)
+$coreOptsCard.Controls.Add($extraLabel)
+
 $extraBox = [Windows.Forms.TextBox]::new()
 $extraBox.Text = ($savedSettings.ExtraAllowedIps -join ', ')
-$extraBox.SetBounds(3, 189, 524, 25)
+$extraBox.BorderStyle = 'FixedSingle'
+$extraBox.SetBounds(14, 191, 514, 24)
 $extraBox.AccessibleName = '额外放行 IP 或 CIDR'
-$optsGroup.Controls.Add($extraBox)
+$coreOptsCard.Controls.Add($extraBox)
+
+$autoStartTaskName = 'ClashKillSwitch-AutoStart'
+$existingAutoTask = Get-ScheduledTask -TaskName $autoStartTaskName -ErrorAction SilentlyContinue
+$initAutoStart = ($null -ne $existingAutoTask)
+$initAutoEnable = ($initAutoStart -and ($existingAutoTask.Actions[0].Arguments -match '(?i)-AutoEnable\b'))
+
+$startupCard = [Windows.Forms.Panel]::new()
+$startupCard.SetBounds(2, 236, 542, 74)
+Set-CardChrome $startupCard
+$optsGroup.Controls.Add($startupCard)
+
+$chkAutoStart = [Windows.Forms.CheckBox]::new()
+$chkAutoStart.Text = '登录 Windows 时自动启动托盘（高权限计划任务）'
+$chkAutoStart.Checked = $initAutoStart
+$chkAutoStart.SetBounds(14, 12, 514, 22)
+$startupCard.Controls.Add($chkAutoStart)
+
+$chkAutoEnableOnStart = [Windows.Forms.CheckBox]::new()
+$chkAutoEnableOnStart.Text = '启动托盘后自动开启断线保护（需先开 Clash TUN）'
+$chkAutoEnableOnStart.Checked = $initAutoEnable
+$chkAutoEnableOnStart.Enabled = $initAutoStart
+$chkAutoEnableOnStart.SetBounds(34, 40, 494, 22)
+$startupCard.Controls.Add($chkAutoEnableOnStart)
+
 $optionsApplyBtn = [Windows.Forms.Button]::new()
 $optionsApplyBtn.Text = '应用更改'
-$optionsApplyBtn.SetBounds(365, 218, 162, 28)
+Set-SecondaryButtonStyle $optionsApplyBtn
+$optionsApplyBtn.SetBounds(382, 316, 162, 30)
 $optsGroup.Controls.Add($optionsApplyBtn)
 
-$auditGroup = [Windows.Forms.GroupBox]::new()
-$auditGroup.Text = '规则检查'
-$auditGroup.SetBounds(14, 12, 534, 111)
+$auditGroup = [Windows.Forms.Panel]::new()
+$auditGroup.SetBounds(14, 14, 544, 126)
+Set-CardChrome $auditGroup
 $diagnosticsPage.Controls.Add($auditGroup)
+
+$auditTitle = [Windows.Forms.Label]::new()
+$auditTitle.Text = '防火墙子层与规则检查'
+$auditTitle.Font = [Drawing.Font]::new($form.Font.FontFamily, 9, [Drawing.FontStyle]::Bold)
+$auditTitle.ForeColor = $textPrimary
+$auditTitle.SetBounds(16, 12, 260, 20)
+$auditGroup.Controls.Add($auditTitle)
+
 $auditLabel = [Windows.Forms.Label]::new()
-$auditLabel.SetBounds(15, 25, 505, 54)
+$auditLabel.ForeColor = $textMuted
+$auditLabel.SetBounds(16, 38, 512, 74)
 $auditGroup.Controls.Add($auditLabel)
 foreach ($label in @($statusLabel, $statusHint, $upstreamLabel, $auditLabel)) {
     $label.AutoEllipsis = $true
 }
 $validateBtn = [Windows.Forms.Button]::new()
 $validateBtn.Text = '校验规则'
-$validateBtn.SetBounds(14, 140, 164, 36)
+Set-SecondaryButtonStyle $validateBtn
+$validateBtn.SetBounds(14, 158, 170, 38)
 $diagnosticsPage.Controls.Add($validateBtn)
 $probeBtn = [Windows.Forms.Button]::new()
-$probeBtn.SetBounds(199, 140, 164, 36)
+Set-SecondaryButtonStyle $probeBtn
+$probeBtn.SetBounds(201, 158, 170, 38)
 $diagnosticsPage.Controls.Add($probeBtn)
 $auditBtn = [Windows.Forms.Button]::new()
 $auditBtn.Text = '刷新规则巡检'
-$auditBtn.SetBounds(384, 140, 164, 36)
+Set-SecondaryButtonStyle $auditBtn
+$auditBtn.SetBounds(388, 158, 170, 38)
 $diagnosticsPage.Controls.Add($auditBtn)
 $copyBtn = [Windows.Forms.Button]::new()
 $copyBtn.Text = '复制诊断信息'
-$copyBtn.SetBounds(14, 200, 164, 32)
+Set-SecondaryButtonStyle $copyBtn
+$copyBtn.SetBounds(14, 210, 170, 34)
 $diagnosticsPage.Controls.Add($copyBtn)
 
+$checkUpdateBtn = [Windows.Forms.Button]::new()
+$checkUpdateBtn.Text = '检查更新'
+Set-SecondaryButtonStyle $checkUpdateBtn
+$checkUpdateBtn.SetBounds(201, 210, 170, 34)
+$diagnosticsPage.Controls.Add($checkUpdateBtn)
+
+$footerDivider = [Windows.Forms.Panel]::new()
+$footerDivider.BackColor = $cardBorder
+$footerDivider.SetBounds(0, 488, 620, 1)
+$form.Controls.Add($footerDivider)
+
+if (-not ('Win11ProgressRing' -as [type])) {
+    Add-Type -ReferencedAssemblies 'System.Windows.Forms', 'System.Drawing' -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+
+public sealed class Win11ProgressRing : Control
+{
+    private float angle = 0f;
+    public Color AccentColor { get; set; }
+    public Color TrackColor { get; set; }
+
+    public Win11ProgressRing()
+    {
+        AccentColor = Color.FromArgb(0, 103, 192);
+        TrackColor = Color.FromArgb(226, 226, 226);
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+        BackColor = Color.Transparent;
+    }
+
+    public void Step(float delta)
+    {
+        angle = (angle + delta) % 360f;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        RectangleF rect = new RectangleF(2f, 2f, Width - 4f, Height - 4f);
+        using (Pen track = new Pen(TrackColor, 2.2f))
+        {
+            e.Graphics.DrawEllipse(track, rect);
+        }
+        using (Pen arc = new Pen(AccentColor, 2.2f))
+        {
+            arc.StartCap = LineCap.Round;
+            arc.EndCap = LineCap.Round;
+            e.Graphics.DrawArc(arc, rect, angle, 110f);
+        }
+    }
+}
+'@ -ErrorAction SilentlyContinue
+}
+
+$progressRing = [Win11ProgressRing]::new()
+$progressRing.BackColor = $winBg
+$progressRing.SetBounds(20, 498, 16, 16)
+$progressRing.Visible = $false
+$form.Controls.Add($progressRing)
+
+$progressPctLabel = [Windows.Forms.Label]::new()
+$progressPctLabel.SetBounds(41, 496, 40, 22)
+$progressPctLabel.ForeColor = $accentBlue
+$progressPctLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.75, [Drawing.FontStyle]::Bold)
+$progressPctLabel.TextAlign = 'MiddleLeft'
+$progressPctLabel.Text = '0%'
+$progressPctLabel.Visible = $false
+$form.Controls.Add($progressPctLabel)
+$script:ProgressPercent = 0.0
+
 $progressLabel = [Windows.Forms.Label]::new()
-$progressLabel.SetBounds(20, 389, 570, 24)
+$progressLabel.SetBounds(20, 496, 580, 22)
+$progressLabel.ForeColor = $textMuted
+$progressLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.75)
+$progressLabel.TextAlign = 'MiddleLeft'
 $progressLabel.AutoEllipsis = $true
 $progressLabel.Text = '就绪'
 $form.Controls.Add($progressLabel)
-$progressBar = [Windows.Forms.ProgressBar]::new()
-$progressBar.SetBounds(20, 421, 570, 14)
-$progressBar.AccessibleName = '操作进度'
-$progressBar.Visible = $false
-$form.Controls.Add($progressBar)
-$detailsTip.SetToolTip($hideBtn, '收起后，已开启的保护继续运行。')
-$detailsTip.SetToolTip($validateBtn, '让 Windows 校验规则并回滚验证事务。')
-$detailsTip.SetToolTip($probeBtn, '请求 Cloudflare 测试页，检查当前连接。')
-$detailsTip.SetToolTip($copyBtn, '复制状态摘要和最近一次操作结果到剪贴板。')
+
 function Show-ActionStage([string]$message) {
     $progressLabel.Text = $message
     $detailsTip.SetToolTip($progressLabel, $message)
     $progressLabel.Refresh()
-    $progressBar.Refresh()
+    if ($progressRing.Visible) { $progressRing.Refresh() }
 }
+$detailsTip.SetToolTip($hideBtn, '收起后，已开启的保护继续运行。')
+$detailsTip.SetToolTip($validateBtn, '让 Windows 校验规则并回滚验证事务。')
+$detailsTip.SetToolTip($probeBtn, '请求 Cloudflare 测试页，检查当前连接。')
+$detailsTip.SetToolTip($copyBtn, '复制状态摘要和最近一次操作结果到剪贴板。')
 
 # --- Tray icon & context menu ---
 $menu = [Windows.Forms.ContextMenuStrip]::new()
@@ -188,6 +477,8 @@ $toggleItem = $menu.Items.Add('开启保护')
 $applyItem = $menu.Items.Add('应用 / 刷新节点')
 $probeItem = $menu.Items.Add('探活测试')
 [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
+$updateItem = $menu.Items.Add('检查更新')
+$restartItem = $menu.Items.Add('重启托盘')
 $exitItem = $menu.Items.Add('退出')
 
 $trayIcon = [Windows.Forms.NotifyIcon]::new()
@@ -222,9 +513,15 @@ function Update-UiDependencies {
         $chkPacketLayer.Checked = $false
         $chkPacketLayer.Enabled = $false
         $extraBox.Enabled = $false
+        $packetHint.ForeColor = $errRed
+        $packetHint.Text = '高风险警告：已停用包层拦截，无法阻止 Clash DIRECT 回退、既有直连(conntrack)或底层旁路。'
+        $detailsTip.SetToolTip($packetHint, '未锁定上游 IP 时，传输层与 IP 包层拦截自动停用；无法阻止 Clash DIRECT 回退、已建立直连套接字(conntrack)或绕过连接层的包。')
     } else {
         $chkPacketLayer.Enabled = $true
         $extraBox.Enabled = $true
+        $packetHint.ForeColor = $textMuted
+        $packetHint.Text = '传输层和 IP 包层拦截需要锁定上游 IP。'
+        $detailsTip.SetToolTip($packetHint, $packetHint.Text)
     }
 }
 
@@ -240,29 +537,52 @@ function Update-TrayState {
     $toggleItem.Enabled = !$busy
     $applyBtn.Enabled = $hasProtection -and !$busy
     $applyItem.Enabled = $applyBtn.Enabled
-    $optionsApplyBtn.Enabled = $dirty -and !$busy
+    $canApplyOpts = (!$busy) -and ($dirty -or !$hasProtection)
+    $optionsApplyBtn.Enabled = $canApplyOpts
+    $optionsApplyBtn.Text = if ($hasProtection) { '应用更改' } else { '保存设置' }
+    if ($canApplyOpts -and $dirty) {
+        $optionsApplyBtn.FlatStyle = 'Flat'
+        $optionsApplyBtn.FlatAppearance.BorderSize = 0
+        $optionsApplyBtn.UseVisualStyleBackColor = $false
+        $optionsApplyBtn.BackColor = $accentBlue
+        $optionsApplyBtn.ForeColor = [Drawing.Color]::White
+        $optionsApplyBtn.FlatAppearance.MouseOverBackColor = $accentHover
+    } elseif ($canApplyOpts) {
+        Set-SecondaryButtonStyle $optionsApplyBtn
+    } else {
+        $optionsApplyBtn.FlatStyle = 'Flat'
+        $optionsApplyBtn.UseVisualStyleBackColor = $false
+        $optionsApplyBtn.BackColor = [Drawing.Color]::FromArgb(245, 245, 245)
+        $optionsApplyBtn.ForeColor = [Drawing.Color]::FromArgb(160, 160, 160)
+        $optionsApplyBtn.FlatAppearance.BorderSize = 1
+        $optionsApplyBtn.FlatAppearance.BorderColor = $cardBorder
+    }
     $validateBtn.Enabled = !$busy
     $probeBtn.Enabled = !$busy
     $probeItem.Enabled = !$busy
     $auditBtn.Enabled = !$busy
+    $checkUpdateBtn.Enabled = !$busy
+    $updateItem.Enabled = !$busy
+    $restartItem.Enabled = !$busy
     $exitItem.Enabled = !$busy
     $optsGroup.Enabled = !$busy
     if ($hasProtection -or $busy) {
-        $toggleBtn.FlatStyle = 'Standard'
-        $toggleBtn.UseVisualStyleBackColor = $true
-        $toggleBtn.ForeColor = [Drawing.SystemColors]::ControlText
+        Set-SecondaryButtonStyle $toggleBtn
     } else {
         $toggleBtn.FlatStyle = 'Flat'
         $toggleBtn.FlatAppearance.BorderSize = 0
         $toggleBtn.UseVisualStyleBackColor = $false
-        $toggleBtn.BackColor = [Drawing.SystemColors]::Highlight
-        $toggleBtn.ForeColor = [Drawing.SystemColors]::HighlightText
+        $toggleBtn.BackColor = $accentBlue
+        $toggleBtn.ForeColor = [Drawing.Color]::White
+        $toggleBtn.FlatAppearance.MouseOverBackColor = $accentHover
+        $toggleBtn.FlatAppearance.MouseDownBackColor = [Drawing.Color]::FromArgb(0, 78, 148)
     }
 
     if ($busy) {
         $statusLabel.Text = '正在处理'
         $statusHint.Text = '请等待此操作结束。你仍可以收起窗口。'
-        $statusLabel.ForeColor = [Drawing.SystemColors]::ControlText
+        $statusLabel.ForeColor = $textPrimary
+        $statusAccentBar.BackColor = $accentBlue
         $detailsTip.SetToolTip($statusLabel, $statusLabel.Text)
         $trayIcon.Text = "$appName · 正在处理"
         return
@@ -270,31 +590,62 @@ function Update-TrayState {
     if ($null -ne $state.Session) {
         $active = $state.ActiveSettings
         $isStrongest = $active.PinUpstreamIps -and $active.PacketLayerLock -and $active.BlockPhysicalIpv6 -and !$active.AllowLan
-        $statusLabel.Text = if ($state.TunChanged) { 'TUN 需要刷新' } else { '保护已开启' }
-        $statusHint.Text = if ($state.TunChanged) {
-            "检测到 TUN 断开或重建。恢复后点「$($applyBtn.Text)」重新绑定。"
+        if ($state.TunChanged) {
+            $statusLabel.Text = 'TUN 需要刷新'
+            $statusHint.Text = "检测到 TUN 断开或重建。恢复后点「$($applyBtn.Text)」重新绑定。"
+            $statusLabel.ForeColor = $errRed
+            $statusAccentBar.BackColor = $errRed
+            $trayIcon.Text = "$appName · TUN 需要刷新"
+        } elseif ($state.ControllerDrift) {
+            $statusLabel.Text = '节点或模式已变更'
+            $statusHint.Text = $state.ControllerDriftReason
+            $statusLabel.ForeColor = $errRed
+            $statusAccentBar.BackColor = $errRed
+            $trayIcon.Text = "$appName · 节点或模式已变更"
+        } elseif (!$active.PinUpstreamIps) {
+            $statusLabel.Text = '保护已开启（高风险模式）'
+            $statusHint.Text = if ($dirty) {
+                '高风险：未锁定上游 IP 且包层拦截已停用；另有未应用的选项改动。'
+            } else {
+                '高风险警告：未锁定上游 IP，包层拦截已停用，无法阻止 Clash DIRECT 回退、既有连接或底层旁路。'
+            }
+            $statusLabel.ForeColor = $warnAmber
+            $statusAccentBar.BackColor = $warnAmber
+            $trayIcon.Text = "$appName · 高风险（未锁定上游）"
         } elseif ($dirty) {
-            '当前仍使用原设置。点「应用更改」使新选项生效。'
+            $statusLabel.Text = '保护已开启'
+            $statusHint.Text = '当前仍使用原设置。点「应用更改」使新选项生效。'
+            $statusLabel.ForeColor = $warnAmber
+            $statusAccentBar.BackColor = $warnAmber
+            $trayIcon.Text = "$appName · 保护已开启"
         } elseif ($isStrongest) {
-            '上游 IP 锁定、传输层与包层拦截、物理网卡 IPv6 限制均已开启。'
+            $statusLabel.Text = '保护已开启'
+            $statusHint.Text = '上游 IP 锁定、传输层与包层拦截、物理网卡 IPv6 限制均已开启。'
+            $statusLabel.ForeColor = $okGreen
+            $statusAccentBar.BackColor = $okGreen
+            $trayIcon.Text = "$appName · 保护已开启"
         } else {
-            '使用自定义防护选项。可以在「防护选项」查看所选配置。'
-        }
-        $statusLabel.ForeColor = if ($state.TunChanged) {
-            [Drawing.Color]::Firebrick
-        } elseif ($dirty) {
-            [Drawing.Color]::DarkOrange
-        } else {
-            [Drawing.Color]::DarkGreen
+            $statusLabel.Text = '保护已开启'
+            $statusHint.Text = '使用自定义防护选项。可以在「防护选项」查看所选配置。'
+            $statusLabel.ForeColor = $okGreen
+            $statusAccentBar.BackColor = $okGreen
+            $trayIcon.Text = "$appName · 保护已开启"
         }
         $toggleBtn.Text = '关闭保护'
         $probeBtn.Text = '测试当前连接'
         $detailsTip.SetToolTip($probeBtn, '通过当前 TUN 请求 Cloudflare，不切换保护规则。')
-        $trayIcon.Text = if ($state.TunChanged) { "$appName · TUN 需要刷新" } else { "$appName · 保护已开启" }
     } else {
-        $statusLabel.Text = '保护未开启'
-        $statusHint.Text = '确认 Mihomo 的 TUN 已开启，再点「开启保护」。'
-        $statusLabel.ForeColor = [Drawing.SystemColors]::ControlText
+        if (!$uiSettings.PinUpstreamIps) {
+            $statusLabel.Text = '保护未开启（高风险选项）'
+            $statusHint.Text = '高风险警告：未勾选上游 IP 锁定，开启后包层拦截将停用，无法阻止 Clash DIRECT 回退或既有直连。'
+            $statusLabel.ForeColor = $warnAmber
+            $statusAccentBar.BackColor = $warnAmber
+        } else {
+            $statusLabel.Text = '保护未开启'
+            $statusHint.Text = '确认 Mihomo 的 TUN 已开启，再点「开启保护」。'
+            $statusLabel.ForeColor = $textPrimary
+            $statusAccentBar.BackColor = $idleSlate
+        }
         $toggleBtn.Text = '开启保护'
         $probeBtn.Text = '测试开关'
         $detailsTip.SetToolTip($probeBtn, '通过 Cloudflare 检查开关前、临时开启时和恢复后的连接。')
@@ -319,13 +670,23 @@ function Save-UiPreferences {
 }
 
 $script:SuppressUiEvents = $false
+$script:LastPinUpstreamChecked = $chkPinUpstream.Checked
 $onOptionChanged = {
     if ($script:SuppressUiEvents) { return }
     $script:SuppressUiEvents = $true
     try {
+        $pinChanged = ($chkPinUpstream.Checked -ne $script:LastPinUpstreamChecked)
+        $script:LastPinUpstreamChecked = $chkPinUpstream.Checked
         Update-UiDependencies
         Save-UiPreferences
         Update-TrayState
+        if ($pinChanged -and !$chkPinUpstream.Checked) {
+            $progressLabel.ForeColor = [Drawing.Color]::Firebrick
+            Show-ActionStage '高风险警告：已关闭上游 IP 锁定，包层拦截将停用，无法阻止 DIRECT 回退或既有直连！'
+        } elseif ($pinChanged -and $chkPinUpstream.Checked -and $null -eq $pendingAction.Pipeline) {
+            $progressLabel.ForeColor = [Drawing.SystemColors]::ControlText
+            Show-ActionStage '已恢复上游 IP 锁定选项。'
+        }
     } finally {
         $script:SuppressUiEvents = $false
     }
@@ -334,6 +695,76 @@ $chkPinUpstream.Add_CheckedChanged($onOptionChanged)
 $chkPacketLayer.Add_CheckedChanged($onOptionChanged)
 $chkBlockIpv6.Add_CheckedChanged($onOptionChanged)
 $chkAllowLan.Add_CheckedChanged($onOptionChanged)
+
+$autoTaskPending = @{ Pipeline = $null; Async = $null; WantStart = $false; WantEnable = $false }
+$autoTaskTimer = [Windows.Forms.Timer]::new()
+$autoTaskTimer.Interval = 40
+$autoTaskTimer.Add_Tick({
+    if ($null -eq $autoTaskPending.Pipeline -or !$autoTaskPending.Async.IsCompleted) { return }
+    $autoTaskTimer.Stop()
+    $p = $autoTaskPending.Pipeline
+    $asyncHandle = $autoTaskPending.Async
+    $ws = $autoTaskPending.WantStart
+    $we = $autoTaskPending.WantEnable
+    $autoTaskPending.Pipeline = $null
+    $autoTaskPending.Async = $null
+    try {
+        [void]$p.EndInvoke($asyncHandle)
+        if ($p.HadErrors) { throw [string]$p.Streams.Error[0] }
+        $state.LastResult = if (-not $ws) { '已关闭开机自动启动托盘。' }
+            elseif ($we) { '已设置开机自启托盘并自动开启保护。' }
+            else { '已设置开机自启托盘（默认不自动开启保护）。' }
+        $progressLabel.ForeColor = $okGreen
+        Show-ActionStage $state.LastResult
+    } catch {
+        [void][Windows.Forms.MessageBox]::Show("更新开机自启任务失败：$($_.Exception.Message)", $appName, 'OK', 'Warning')
+    } finally {
+        $p.Dispose()
+    }
+})
+
+$updateAutoStartTask = {
+    if ($script:SuppressUiEvents) { return }
+    $wantStart = $chkAutoStart.Checked
+    $wantEnable = ($wantStart -and $chkAutoEnableOnStart.Checked)
+    $chkAutoEnableOnStart.Enabled = $wantStart
+    if ($null -ne $autoTaskPending.Pipeline) { return }
+
+    $trayEntry = Join-Path $PSScriptRoot 'TrayEntry.ps1'
+    $scriptTarget = if (Test-Path -LiteralPath $trayEntry -PathType Leaf) { $trayEntry } else { Join-Path $PSScriptRoot 'Clash-Kill-Switch.ps1' }
+    $argStr = if ($scriptTarget -eq $trayEntry) {
+        if ($wantEnable) { "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptTarget`" -AutoEnable" }
+        else { "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptTarget`"" }
+    } else {
+        if ($wantEnable) { "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptTarget`" -Tray -AutoEnable" }
+        else { "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptTarget`" -Tray" }
+    }
+    $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+    $p = [PowerShell]::Create()
+    [void]$p.AddScript({
+        param($tName, $ws, $aStr, $uId)
+        if (-not $ws) {
+            Unregister-ScheduledTask -TaskName $tName -Confirm:$false -ErrorAction SilentlyContinue
+        } else {
+            $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $aStr
+            $trg = New-ScheduledTaskTrigger -AtLogOn
+            $pri = New-ScheduledTaskPrincipal -UserId $uId -LogonType Interactive -RunLevel Highest
+            $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+            Register-ScheduledTask -TaskName $tName -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null
+        }
+    }).AddArgument($autoStartTaskName).AddArgument($wantStart).AddArgument($argStr).AddArgument($userId)
+
+    $autoTaskPending.Pipeline = $p
+    $autoTaskPending.WantStart = $wantStart
+    $autoTaskPending.WantEnable = $wantEnable
+    $autoTaskPending.Async = $p.BeginInvoke()
+    $progressLabel.ForeColor = $textMuted
+    Show-ActionStage '正在后台更新开机自启设置…'
+    $autoTaskTimer.Start()
+}
+$chkAutoStart.Add_CheckedChanged($updateAutoStartTask)
+$chkAutoEnableOnStart.Add_CheckedChanged($updateAutoStartTask)
 $extraBox.Add_TextChanged({ if (!$script:SuppressUiEvents) { Update-TrayState } })
 $extraBox.Add_Leave({
     if (!$script:SuppressUiEvents -and $null -eq $pendingAction.Pipeline) {
@@ -347,17 +778,20 @@ $showWindow = { $form.Show(); $form.WindowState = 'Normal'; $form.Activate() }
 # The worker stays alive while protection holds its thread-owned mutex.
 $workerState = @{ Session = $null; Lock = $null }
 $workerLifetime = @{ Runspace = $null }
+$watcherLifetime = @{ Runspace = $null }
+$watcherPending = @{ Pipeline = $null; Async = $null; Generation = 0 }
 $coreScriptPath = Join-Path $PSScriptRoot 'Clash-Kill-Switch.ps1'
+$script:CoreHelperFunctions = $null
 
-function Get-TrayWorker {
-    if ($workerLifetime.Runspace) { return $workerLifetime.Runspace }
+function Get-CoreHelperFunctions {
+    if ($null -ne $script:CoreHelperFunctions) { return $script:CoreHelperFunctions }
 
     $tokens = $null
     $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($coreScriptPath, [ref]$tokens, [ref]$errors)
     if ($errors) { throw 'Unable to parse the protection helpers.' }
 
-    $initialState = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+    $defs = [System.Collections.Generic.List[object]]::new()
     foreach ($definition in $ast.EndBlock.Statements) {
         if ($definition -is [Management.Automation.Language.FunctionDefinitionAst]) {
             $extent = $definition.Body.Extent.Text
@@ -366,14 +800,25 @@ function Get-TrayWorker {
                 $parameters = ($definition.Parameters | ForEach-Object { $_.Extent.Text }) -join ', '
                 $body = "param($parameters)`n$body"
             }
-            $initialState.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new(
-                $definition.Name, $body))
+            $defs.Add([pscustomobject]@{ Name = $definition.Name; Body = $body })
         }
+    }
+    $script:CoreHelperFunctions = $defs.ToArray()
+    return $script:CoreHelperFunctions
+}
+
+function New-CoreHelperRunspace([bool]$IncludeWorkerState) {
+    $initialState = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+    foreach ($fn in (Get-CoreHelperFunctions)) {
+        $initialState.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new(
+            $fn.Name, $fn.Body))
     }
     $initialState.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new(
         'ErrorActionPreference', 'Stop', 'Propagate background errors'))
-    $initialState.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new(
-        'TrayWorkerState', $workerState, 'Current protection session and mutex'))
+    if ($IncludeWorkerState) {
+        $initialState.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new(
+            'TrayWorkerState', $workerState, 'Current protection session and mutex'))
+    }
     foreach ($name in @('TunAlias', 'ClashExe', 'CageExe', 'MihomoConfig', 'ExplicitClashExe', 'ExplicitCageExe', 'SettingsPath')) {
         $initialState.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new(
             $name, (Get-Variable -Name $name -ValueOnly), 'Protection configuration'))
@@ -383,12 +828,23 @@ function Get-TrayWorker {
     try {
         $runspace.ThreadOptions = 'ReuseThread'
         $runspace.Open()
-        $workerLifetime.Runspace = $runspace
         return $runspace
     } catch {
         $runspace.Dispose()
         throw
     }
+}
+
+function Get-TrayWorker {
+    if ($workerLifetime.Runspace) { return $workerLifetime.Runspace }
+    $workerLifetime.Runspace = New-CoreHelperRunspace $true
+    return $workerLifetime.Runspace
+}
+
+function Get-DriftWatcherRunspace {
+    if ($watcherLifetime.Runspace) { return $watcherLifetime.Runspace }
+    $watcherLifetime.Runspace = New-CoreHelperRunspace $false
+    return $watcherLifetime.Runspace
 }
 
 function Close-IdleTrayWorker {
@@ -397,6 +853,14 @@ function Close-IdleTrayWorker {
         $workerLifetime.Runspace = $null
     }
 }
+
+function Close-IdleDriftWatcher {
+    if ($watcherLifetime.Runspace -and $null -eq $watcherPending.Pipeline -and $null -eq $state.Session) {
+        $watcherLifetime.Runspace.Dispose()
+        $watcherLifetime.Runspace = $null
+    }
+}
+
 $runWorkerAction = {
     param($kind, $settings)
     $result = @{ Started = $null; Audit = $null; Message = $null; Warning = $false }
@@ -452,13 +916,23 @@ $runWorkerAction = {
 }
 
 $actionTimer = [Windows.Forms.Timer]::new()
-$actionTimer.Interval = 35
-$progressDismissTimer = [Windows.Forms.Timer]::new()
-$progressDismissTimer.Interval = 650
-$progressDismissTimer.Add_Tick({
-    $progressDismissTimer.Stop()
-    $progressBar.Visible = $false
+$actionTimer.Interval = 25
+$ringDismissTimer = [Windows.Forms.Timer]::new()
+$ringDismissTimer.Interval = 350
+$ringDismissTimer.Add_Tick({
+    $ringDismissTimer.Stop()
+    Set-ProgressRingActive $false
 })
+
+function Set-ProgressRingActive([bool]$active) {
+    $progressRing.Visible = $active
+    $progressPctLabel.Visible = $active
+    if ($active) {
+        $progressLabel.SetBounds(84, 496, 516, 22)
+    } else {
+        $progressLabel.SetBounds(20, 496, 580, 22)
+    }
+}
 
 function Queue-UiAction([string]$kind, [string]$caption) {
     if ($null -ne $pendingAction.Pipeline) { return }
@@ -474,22 +948,29 @@ function Queue-UiAction([string]$kind, [string]$caption) {
         [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Clash Kill Switch', 'OK', 'Error')
         return
     }
-    $progressDismissTimer.Stop()
+    $ringDismissTimer.Stop()
     $pendingAction.Pipeline = $pipeline
     $pendingAction.Async = $async
     $pendingAction.Kind = $kind
     $pendingAction.Settings = $settings
     Update-TrayState
-    $progressLabel.ForeColor = [Drawing.SystemColors]::ControlText
+    $progressLabel.ForeColor = $textPrimary
     $progressLabel.Visible = $true
-    $progressBar.Style = 'Marquee'
-    $progressBar.MarqueeAnimationSpeed = 30
-    $progressBar.Visible = $true
+    $script:ProgressPercent = 8.0
+    $progressPctLabel.Text = '8%'
+    Set-ProgressRingActive $true
     Show-ActionStage $caption
     $actionTimer.Start()
 }
 
 $actionTimer.Add_Tick({
+    if ($progressRing.Visible -and !$pendingAction.Async.IsCompleted) {
+        $progressRing.Step(12)
+        if ($script:ProgressPercent -lt 92.0) {
+            $script:ProgressPercent += [Math]::Max(0.35, (92.0 - $script:ProgressPercent) * 0.045)
+            $progressPctLabel.Text = ("{0}%" -f [int][Math]::Floor($script:ProgressPercent))
+        }
+    }
     if (!$pendingAction.Async.IsCompleted) { return }
     $actionTimer.Stop()
     $pipeline = $pendingAction.Pipeline
@@ -505,6 +986,11 @@ $actionTimer.Add_Tick({
             $state.TunIfIndex = $result.Started.TunIfIndex
             $state.TunChanged = $false
             $state.UpstreamSummary = $result.Started.UpstreamSummary
+            $state.UpstreamFingerprint = [string]$result.Started.UpstreamFingerprint
+            $state.ControllerDrift = $false
+            $state.ControllerDriftReason = ''
+            $state.ControllerCheckTick = 0
+            $state.SessionGeneration++
         }
         if ($result.Audit) { $state.AuditSummary = $result.Audit }
     } catch {
@@ -515,21 +1001,25 @@ $actionTimer.Add_Tick({
             $state.ActiveSettings = $null
             $state.TunIfIndex = [uint32]0
             $state.TunChanged = $false
+            $state.UpstreamFingerprint = ''
+            $state.ControllerDrift = $false
+            $state.ControllerDriftReason = ''
+            $state.ControllerCheckTick = 0
+            $state.SessionGeneration++
         }
         $pipeline.Dispose()
         $pendingAction.Pipeline = $null
         $pendingAction.Async = $null
         Close-IdleTrayWorker
+        if ($null -eq $state.Session) { Close-IdleDriftWatcher }
         $tunTimer.Enabled = $null -ne $state.Session
-        $progressBar.MarqueeAnimationSpeed = 0
         if ($failure) {
-            $progressBar.Visible = $false
-            $progressLabel.ForeColor = [Drawing.Color]::Firebrick
+            Set-ProgressRingActive $false
+            $progressLabel.ForeColor = $errRed
             $state.LastResult = "操作失败：$failure"
             Show-ActionStage $state.LastResult
         } else {
-            $progressBar.Style = 'Continuous'
-            $progressBar.Value = $progressBar.Maximum
+            $progressPctLabel.Text = '100%'
             $message = switch ($kind) {
                 'Enable' { '已开启保护。' }
                 'Disable' { '已关闭保护。' }
@@ -537,10 +1027,10 @@ $actionTimer.Add_Tick({
                 'Audit' { '已更新子层巡检。' }
                 default { ($result.Message -replace '\r?\n', '  ') }
             }
-            if ($result.Warning) { $progressLabel.ForeColor = [Drawing.Color]::DarkOrange }
+            if ($result.Warning) { $progressLabel.ForeColor = $warnAmber } else { $progressLabel.ForeColor = $textMuted }
             $state.LastResult = $message
             Show-ActionStage $state.LastResult
-            $progressDismissTimer.Start()
+            $ringDismissTimer.Start()
         }
         Update-TrayState
     }
@@ -560,13 +1050,27 @@ $toggleBtn.Add_Click($toggleAction)
 $toggleItem.Add_Click($toggleAction)
 $applyBtn.Add_Click($refreshAction)
 $applyItem.Add_Click($refreshAction)
-$optionsApplyBtn.Add_Click($refreshAction)
+$optionsApplyBtn.Add_Click({
+    Save-UiPreferences
+    if ($null -ne $state.Session) {
+        Queue-UiAction 'Refresh' '正在解析节点并更新规则…'
+    } else {
+        $progressLabel.ForeColor = $okGreen
+        $state.LastResult = '防护选项已保存（将在下次开启保护时生效）。'
+        Show-ActionStage $state.LastResult
+        Update-TrayState
+    }
+})
 $validateBtn.Add_Click({ Queue-UiAction 'Validate' '正在校验规则…' })
 $probeBtn.Add_Click({ Queue-UiAction 'Probe' '正在检查 HTTPS 连通性…' })
 $probeItem.Add_Click({ & $showWindow; $tabs.SelectedTab = $diagnosticsPage; Queue-UiAction 'Probe' '正在检查 HTTPS 连通性…' })
 $auditBtn.Add_Click({ Queue-UiAction 'Audit' '正在读取防火墙子层…' })
 $openItem.Add_Click($showWindow)
 $trayIcon.Add_DoubleClick($showWindow)
+$trayIcon.Add_MouseClick({
+    param($sender, $eventArgs)
+    if ($eventArgs.Button -eq [Windows.Forms.MouseButtons]::Left) { & $showWindow }
+})
 $form.Add_KeyDown({
     param($sender, $eventArgs)
     if ($eventArgs.KeyCode -eq 'Escape') {
@@ -576,7 +1080,7 @@ $form.Add_KeyDown({
 })
 $copyBtn.Add_Click({
     try {
-        $report = @("$appName v$appVersion", $clientLabel, $statusLabel.Text, $upstreamLabel.Text, $auditLabel.Text, $state.LastResult)
+        $report = @("$appName v$appVersion", $clientLabel, $statusLabel.Text, $statusHint.Text, $upstreamLabel.Text, $auditLabel.Text, $state.LastResult)
         [Windows.Forms.Clipboard]::SetText(($report -join [Environment]::NewLine))
         $progressLabel.ForeColor = [Drawing.SystemColors]::ControlText
         Show-ActionStage '诊断摘要已复制。'
@@ -584,6 +1088,61 @@ $copyBtn.Add_Click({
         [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, $appName, 'OK', 'Warning')
     }
 })
+$checkUpdateAction = {
+    $repoReleasesUrl = 'https://github.com/makelifeasier/mihomo-kill-switch-windows/releases'
+    $apiUrl = 'https://api.github.com/repos/makelifeasier/mihomo-kill-switch-windows/releases/latest'
+    $progressLabel.ForeColor = $textPrimary
+    Show-ActionStage '正在检查更新…'
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $rel = Invoke-RestMethod -Uri $apiUrl -TimeoutSec 6 -Headers @{ 'User-Agent' = "Mihomo-Kill-Switch/$appVersion" } -ErrorAction Stop
+        $latestTag = ($rel.tag_name -replace '^v', '').Trim()
+        $curVer = [version]$appVersion
+        $latVer = $null
+        if ([version]::TryParse($latestTag, [ref]$latVer) -and $latVer -gt $curVer) {
+            $state.LastResult = "发现新版本 v$latestTag。"
+            $progressLabel.ForeColor = $accentBlue
+            Show-ActionStage $state.LastResult
+            if ([Windows.Forms.MessageBox]::Show("发现新版本 v$latestTag（当前 v$appVersion）。`n是否打开 GitHub 发布页下载？", $appName, 'YesNo', 'Information') -eq 'Yes') {
+                $targetUrl = if ($rel.html_url) { $rel.html_url } else { $repoReleasesUrl }
+                Start-Process $targetUrl
+            }
+        } else {
+            $state.LastResult = "当前已是最新版本 v$appVersion。"
+            $progressLabel.ForeColor = $okGreen
+            Show-ActionStage $state.LastResult
+            [void][Windows.Forms.MessageBox]::Show("当前已是最新版本 v$appVersion。", $appName, 'OK', 'Information')
+        }
+    } catch {
+        $state.LastResult = '检查更新失败，可前往 GitHub Releases 查看。'
+        $progressLabel.ForeColor = $warnAmber
+        Show-ActionStage $state.LastResult
+        if ([Windows.Forms.MessageBox]::Show("无法获取最新版本信息（$($_.Exception.Message)）。`n是否打开 GitHub 发布页查看？", $appName, 'YesNo', 'Warning') -eq 'Yes') {
+            Start-Process $repoReleasesUrl
+        }
+    }
+}
+$checkUpdateBtn.Add_Click($checkUpdateAction)
+$updateItem.Add_Click($checkUpdateAction)
+
+$restartItem.Add_Click({
+    $wasActive = ($null -ne $state.Session)
+    $trayEntry = Join-Path $PSScriptRoot 'TrayEntry.ps1'
+    $scriptTarget = if (Test-Path -LiteralPath $trayEntry -PathType Leaf) { $trayEntry } else { Join-Path $PSScriptRoot 'Clash-Kill-Switch.ps1' }
+    $launchCmd = if ($scriptTarget -eq $trayEntry) {
+        if ($wasActive) { "Start-Sleep -Milliseconds 800; & '$scriptTarget' -AutoEnable" } else { "Start-Sleep -Milliseconds 800; & '$scriptTarget'" }
+    } else {
+        if ($wasActive) { "Start-Sleep -Milliseconds 800; & '$scriptTarget' -Tray -AutoEnable" } else { "Start-Sleep -Milliseconds 800; & '$scriptTarget' -Tray" }
+    }
+    try {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', $launchCmd) -WindowStyle Hidden
+        $state.Exiting = $true
+        $form.Close()
+    } catch {
+        [void][Windows.Forms.MessageBox]::Show("重启托盘失败：$($_.Exception.Message)", $appName, 'OK', 'Error')
+    }
+})
+
 $exitItem.Add_Click({
     if ($state.Session -and [Windows.Forms.MessageBox]::Show(
             '退出后将撤销本工具的断线保护。确定退出吗？', $appName, 'YesNo', 'Warning',
@@ -599,10 +1158,55 @@ $form.Add_FormClosing({
     }
 })
 
-# Read-only watcher: alerts user if Meta TUN disappears or changes ifIndex while protection is active.
+$watcherPollTimer = [Windows.Forms.Timer]::new()
+$watcherPollTimer.Interval = 200
+$completeDriftCheck = {
+    if ($null -eq $watcherPending.Pipeline -or !$watcherPending.Async.IsCompleted) { return }
+    $watcherPollTimer.Stop()
+    $p = $watcherPending.Pipeline
+    $async = $watcherPending.Async
+    $gen = $watcherPending.Generation
+    $watcherPending.Pipeline = $null
+    $watcherPending.Async = $null
+    $driftNow = $false
+    $reasonNow = ''
+    try {
+        $items = $p.EndInvoke($async)
+        if ($p.HadErrors) {
+            $driftNow = $true
+            $reasonNow = "无法读取本地 Clash 控制器状态：$($p.Streams.Error[0])"
+        } elseif ($items -and $items.Count -gt 0) {
+            $res = $items[-1]
+            $driftNow = [bool]$res.Drifted
+            $reasonNow = [string]$res.Reason
+        }
+    } catch {
+        $driftNow = $true
+        $reasonNow = "无法读取本地 Clash 控制器状态：$($_.Exception.Message)"
+    } finally {
+        $p.Dispose()
+    }
+    if ($null -eq $state.Session -or $null -ne $pendingAction.Pipeline -or $gen -ne $state.SessionGeneration) {
+        Close-IdleDriftWatcher
+        return
+    }
+    $changed = ($driftNow -ne $state.ControllerDrift) -or ($driftNow -and ($reasonNow -ne $state.ControllerDriftReason))
+    if ($changed) {
+        $state.ControllerDrift = $driftNow
+        $state.ControllerDriftReason = if ($driftNow) { $reasonNow } else { '' }
+        Update-TrayState
+        if ($driftNow) {
+            $trayIcon.ShowBalloonTip(4500, $appName, $state.ControllerDriftReason, 'Warning')
+        }
+    }
+}
+$watcherPollTimer.Add_Tick($completeDriftCheck)
+
+# Read-only watcher: 3s TUN health check + throttled 9s (every 3rd tick) Mihomo controller mode/upstream drift check.
 $tunTimer = [Windows.Forms.Timer]::new()
 $tunTimer.Interval = 3000
 $tunTimer.Add_Tick({
+    & $completeDriftCheck
     if ($null -ne $pendingAction.Pipeline -or $null -eq $state.Session -or $state.TunIfIndex -eq 0) { return }
     try {
         $cur = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
@@ -620,6 +1224,48 @@ $tunTimer.Add_Tick({
             $trayIcon.ShowBalloonTip(4500, $appName, 'TUN 已断开或重建。恢复后打开面板刷新节点。', 'Warning')
         }
     }
+
+    $state.ControllerCheckTick++
+    if ($state.ControllerCheckTick % 3 -eq 0 -and $null -eq $watcherPending.Pipeline) {
+        $active = $state.ActiveSettings
+        $requiredTun = if ($MihomoConfig) { $TunAlias } else { '' }
+        $p = [PowerShell]::Create()
+        try {
+            $p.Runspace = Get-DriftWatcherRunspace
+            [void]$p.AddScript({
+                param($pinUpstream, $fingerprint, $extraIps, $blockIpv6, $requiredTunName)
+                Test-MihomoControllerDrift ([bool]$pinUpstream) ([string]$fingerprint) ([string[]]$extraIps) ([bool]$blockIpv6) ([string]$requiredTunName)
+            }.ToString()).AddArgument([bool]$active.PinUpstreamIps).AddArgument([string]$state.UpstreamFingerprint).AddArgument([string[]]$active.ExtraAllowedIps).AddArgument([bool]$active.BlockPhysicalIpv6).AddArgument([string]$requiredTun)
+            $watcherPending.Pipeline = $p
+            $watcherPending.Async = $p.BeginInvoke()
+            $watcherPending.Generation = $state.SessionGeneration
+            $watcherPollTimer.Start()
+        } catch {
+            $p.Dispose()
+            $reasonNow = "无法启动控制器漂移巡检：$($_.Exception.Message)"
+            if (!$state.ControllerDrift -or $state.ControllerDriftReason -ne $reasonNow) {
+                $state.ControllerDrift = $true
+                $state.ControllerDriftReason = $reasonNow
+                Update-TrayState
+                $trayIcon.ShowBalloonTip(4500, $appName, $state.ControllerDriftReason, 'Warning')
+            }
+        }
+    }
+})
+
+$script:AutoEnableAttempted = $false
+$form.Add_Shown({
+    if (!$AutoEnable -or $script:AutoEnableAttempted) { return }
+    $script:AutoEnableAttempted = $true
+    if ($null -ne $state.Session -or $null -ne $pendingAction.Pipeline) { return }
+    if (Test-TunReady) {
+        Queue-UiAction 'Enable' '已检测到 TUN 就绪，正在自动开启保护…'
+    } else {
+        $progressLabel.ForeColor = [Drawing.Color]::DarkOrange
+        $state.LastResult = '未自动开启：TUN 尚未就绪，请先启用 Clash TUN 后手动开启保护。'
+        Show-ActionStage $state.LastResult
+        $trayIcon.ShowBalloonTip(4500, $appName, $state.LastResult, 'Warning')
+    }
 })
 
 try {
@@ -627,19 +1273,29 @@ try {
     $trayIcon.Visible = $true
     [Windows.Forms.Application]::Run($form)
 } finally {
-    $progressDismissTimer.Stop()
-    $progressDismissTimer.Dispose()
+    $autoTaskTimer.Stop()
+    $autoTaskTimer.Dispose()
+    $ringDismissTimer.Stop()
+    $ringDismissTimer.Dispose()
     $actionTimer.Stop()
     $actionTimer.Dispose()
+    $watcherPollTimer.Stop()
+    $watcherPollTimer.Dispose()
     $tunTimer.Stop()
     $tunTimer.Dispose()
     $trayIcon.Visible = $false
     $trayIcon.Dispose()
     if ($appIcon) { $appIcon.Dispose() }
+    if ($headerIconBmp) { $headerIconBmp.Dispose() }
     $menu.Dispose()
     $detailsTip.Dispose()
     $form.Dispose()
     try {
+        if ($watcherPending.Pipeline) {
+            try { [void]$watcherPending.Pipeline.EndInvoke($watcherPending.Async) }
+            catch { }
+            finally { $watcherPending.Pipeline.Dispose() }
+        }
         if ($pendingAction.Pipeline) {
             try { [void]$pendingAction.Pipeline.EndInvoke($pendingAction.Async) }
             catch { }
@@ -654,6 +1310,7 @@ try {
             } finally { $cleanup.Dispose() }
         }
     } finally {
+        if ($watcherLifetime.Runspace) { $watcherLifetime.Runspace.Dispose() }
         if ($workerLifetime.Runspace) { $workerLifetime.Runspace.Dispose() }
     }
 }

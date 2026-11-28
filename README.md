@@ -18,7 +18,7 @@ Windows 托盘工具，通过动态 Windows Filtering Platform（WFP）规则限
 | Clash Verge Rev 便携版、自定义安装，或其他使用 Mihomo 的 Windows 客户端 | 通过下方本地配置指定真实核心、有效 YAML 和 TUN 名称 | 使用独立 Mihomo 核心验证了命名管道、带认证的本地 HTTP、固定节点识别和非回环地址拒绝。各客户端的网卡生命周期和断线恢复需实机验证 |
 | macOS、Linux、其他代理内核，以及只开系统代理而未开 TUN 的配置 | 不支持 | — |
 
-需要 Windows PowerShell 5.1 和管理员权限。启用保护后，每 3 秒通过系统接口只读检查 TUN；保护关闭时停止巡检。后台 PowerShell 执行环境按需启动。持有 WFP 会话时保留同一后台线程，以正确持有并释放互斥锁。
+需要 Windows PowerShell 5.1 和管理员权限。启用保护后，每 3 秒通过系统接口只读检查 TUN，并每 9 秒（每 3 次巡检）只读查询一次本地 Mihomo 控制器以检测模式或上游节点漂移；保护关闭时停止巡检。后台 PowerShell 执行环境按需启动。持有 WFP 会话时保留同一后台线程，以正确持有并释放互斥锁。
 
 ### 其他 Mihomo 客户端或便携安装
 
@@ -36,7 +36,7 @@ Windows 托盘工具，通过动态 Windows Filtering Platform（WFP）规则限
 
 Mihomo YAML 必须配置 Windows 本地命名管道 `external-controller-pipe`，或回环 HTTP `external-controller: 127.0.0.1:端口`（也支持 IPv6 回环）。HTTP 控制器必须由所填核心监听。程序从该 YAML 在内存读取 `secret` 并用于本地认证，不改订阅，也不需要在本工具配置中填密钥。不要把控制器绑定到局域网地址。
 
-通用模式的节点锁定只支持 **GLOBAL 下可解析的固定选择**。自动测速、故障转移或负载均衡组不在通用模式适配范围内。优先使用在有效 YAML 的 `proxies:` 列表里可读取的节点。特殊 YAML 结构、客户端私有节点存储和自定义 provider 缓存目录可能无法解析。长链或单独的 Cage 上游需要验证实际物理拨号地址。换节点或 TUN 重建后手动刷新；锁定失败时不会自动改成全放行。
+无论 Clash Verge 默认模式还是通用模式，开启上游 IP 锁定时均只支持 **GLOBAL 下可解析的纯固定 `Selector` 选择链**（含通过 `dialer-proxy` 串联的多级固定代理），遇到 `Fallback`、自动测速（`URLTest`）、负载均衡（`LoadBalance`）、`Relay` 或 `Smart` 等自动/复合策略组时均会直接拒绝启动。优先使用在有效 YAML 的 `proxies:` 列表里可读取的节点。特殊 YAML 结构、客户端私有节点存储和自定义 provider 缓存目录可能无法解析。长链或单独的 Cage 上游需要验证实际物理拨号地址。换节点或 TUN 重建后手动刷新；锁定失败时不会自动改成全放行。
 
 ### 使用边界
 
@@ -51,7 +51,7 @@ Mihomo YAML 必须配置 Windows 本地命名管道 `external-controller-pipe`�
 ### 1. 启动与开关
 1. 先启动 Clash Verge，确认 **TUN 模式已开启**，并在 `GLOBAL` 中选中你正在使用的固定（含前置链式）节点。
 2. 双击 [打开断线保护.vbs](打开断线保护.vbs)，确认 Windows 管理员（UAC）授权，即弹出控制面板窗口。
-3. 点击 **开启保护** 启用防护（每次新启动默认处于关闭状态；窗口点击关闭或 **隐藏到托盘** 后保护仍在后台持续运行）。
+3. 点击 **开启保护** 启用防护（每次手动启动默认处于关闭状态；若命令行显式附加 `-Tray -AutoEnable` 或运行 `TrayEntry.ps1 -AutoEnable`，界面加载完成后若检测到 TUN 已就绪会自动排队开启保护；窗口点击关闭或 **隐藏到托盘** 后保护仍在后台持续运行）。
 4. 右下角系统托盘图标：双击可恢复控制面板，右键可快速 **开启/关闭保护**、**应用 / 刷新节点**、**探活测试** 或 **退出并撤除全部规则**。
 5. 命令行备用入口：[开启断线保护.cmd](开启断线保护.cmd)（交互 CLI），[测试切换.cmd](测试切换.cmd)（调用 `-Probe`）。
 
@@ -59,17 +59,17 @@ Mihomo YAML 必须配置 Windows 本地命名管道 `external-controller-pipe`�
 
 | 面板开关 | 默认值（最强配置） | 作用与说明 |
 |---|---|---|
-| **1. 锁定固定节点出口 IP** | **开启** | 通过 Clash 本地命名管道只读解析当前 `GLOBAL` 生效的直连出口（支持 `dialer-proxy` 多级链式前置节点）并锁定目标 IP。放行范围从“允许核心连全网”收紧为“**仅允许核心连接当前节点 IP**”，防止 Clash 误切 `Rule/DIRECT`、直连 DNS 回退或异常漏流。**关闭此项**可在 Clash 内自由切节点而无需重启保护。 |
+| **1. 锁定固定节点出口 IP** | **开启** | 通过 Clash 本地命名管道/控制器只读解析当前 `GLOBAL` 生效的直连出口（支持 `dialer-proxy` 多级链式前置节点）并锁定目标 IP。放行范围从“允许核心连全网”收紧为“**仅允许核心连接当前节点 IP**”，防止 Clash 误切 `Rule/DIRECT`、直连 DNS 回退或异常漏流。开启此项时，Clash Verge 默认模式与通用 `-MihomoConfig` 模式均强制要求控制器处于 `GLOBAL` 且不能指向 `DIRECT`（`Rule`/`Direct` 模式会给出中英文冲突报错）。**取消勾选此项**会在界面显示高风险警告：包层拦截（`PacketLayerLock`）将同步停用，无法阻止 Clash `DIRECT` 回退、既有直连套接字（conntrack）复用或底层旁路。 |
 | **2. 传输与 IP 包层兜底** | **开启**（依赖开关 1） | 在 `ALE_AUTH_CONNECT` 之上叠加 `OUTBOUND_TRANSPORT` 与 `OUTBOUND_IPPACKET` 包级硬阻断，拦截 ICMP（如 `ping`）、原始套接字（Raw Socket）或绕过连接授权层的底层旁路。因包层无进程上下文，取消开关 1 时会自动禁用本项。 |
 | **3. 物理网卡全阻断 IPv6** | **开启** | 在 WFP 会话内封死物理网卡上的所有非回环 IPv6 出站（含代理核心与 DHCPv6），不改动系统网卡 `ms_tcpip6` 绑定。彻底防止日后接入双栈 Wi-Fi/手机热点时出现公网 IPv6 直连泄漏。仅在你的节点本身是纯 IPv6 上游时才需取消此项。 |
 | **4. 允许局域网设备直连** | **关闭** | 默认拦截一切局域网与多播流量（`mDNS`、`SSDP`、路由器直连 DNS 等）。开启后放行 RFC1918 私网（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`），但**仍默认屏蔽目的端口 53 的 UDP/TCP DNS**，防止经路由器泄漏域名解析。 |
 | **额外白名单 IP/CIDR** | 空 | 可选填入需要额外放行的固定 IP/网段（如 `D:\Cage\resources\mihomo.exe` 使用独立上游节点时），支持 `a.b.c.d` 或 `a.b.c.d/24`，逗号/空格分隔。 |
 
-### 3. 运行时热切换与 TUN 变化提示
+### 3. 运行时热切换与 TUN / 控制器变化提示
 - 在 Clash Verge 内手动切换了节点，或调整了控制面板的复选框后，无需先关保护：点击 **应用 / 刷新节点**。
 - 程序会利用交替双 WFP 子层槽位，先提交新规则会话再卸载旧会话（失败则保留原防护不断流），实现**零撤防空窗**热切换。注意：短暂重叠期内两个槽位并存，若旧槽位未放行新节点，新节点可能有几毫秒短暂拦截/停顿，随后在旧会话释放后立刻通畅（严格保持 `fail-closed`，不靠放宽权限换取无感切换）。
-- 保护运行期间面板每 3 秒做一次只读检测：若 Clash 重建了 `Meta` 网卡或 `Meta` 掉线，顶部状态与托盘悬浮提示会自动变红告警（不会擅自修改规则或自动切节点），提醒你点一次 **应用 / 刷新节点** 重新绑定新 LUID。
-- 若启用「锁定固定节点出口 IP」且 Clash 当前处于 `direct` 模式，程序会拒绝开启/应用并提示先切回 `GLOBAL` 固定节点。
+- 保护运行期间面板每 3 秒做一次只读 TUN 检查，并每 9 秒（每 3 次巡检）只读查询一次本地 Mihomo 控制器：若 `Meta` 网卡掉线/重建，或启用上游锁定时控制器模式偏离 `GLOBAL`、指向 `DIRECT`、当前节点出口 IP 发生变化，顶部状态会变红并弹出托盘气泡告警（**绝不会自动撤除或放宽 WFP 规则**），提醒你切回 `GLOBAL` 或点一次 **应用 / 刷新节点**。
+- 若启用「锁定固定节点出口 IP」且 Clash 当前处于 `Rule` / `Direct` 模式或 `GLOBAL` 解析为 `DIRECT`，程序会拒绝开启/应用并输出中英文说明提示先切回 `GLOBAL` 固定代理节点。
 
 ### 4. 核心可执行文件自动发现
 - 未显式传入 `-ClashExe` 时，自动识别并放行 `C:\Program Files\Clash Verge\` 和 `C:\ProgramData\clash-verge-service\cores\` 下的 `verge-mihomo.exe` 及 `verge-mihomo-alpha.exe`（兼顾普通模式与 Service Mode）。
@@ -82,6 +82,13 @@ Mihomo YAML 必须配置 Windows 本地命名管道 `external-controller-pipe`�
 ```powershell
 # 查看当前开关状态（返回 ACTIVE 或 OFF）
 .\Clash-Kill-Switch.ps1 -Status
+
+# 启动托盘控制面板（默认保持保护关闭，需手动点“开启保护”）
+.\Clash-Kill-Switch.ps1 -Tray
+
+# 启动托盘控制面板，并在界面加载后若 TUN 已就绪则自动开启保护
+.\Clash-Kill-Switch.ps1 -Tray -AutoEnable
+.\TrayEntry.ps1 -AutoEnable
 
 # 仅校验当前设置对应的所有 WFP 层能否写入，随后回滚（不开启保护，运行中亦可安全调用）
 .\Clash-Kill-Switch.ps1 -Validate
@@ -110,9 +117,9 @@ Mihomo YAML 必须配置 Windows 本地命名管道 `external-controller-pipe`�
 | 文件 | 职责与边界 |
 |---|---|
 | [KillSwitch.cs](KillSwitch.cs) | 纯 C# WFP 原生互操作层（**必须保持 C# 5 语法**，因 Windows PowerShell 5.1 `Add-Type` 使用 .NET Framework 4.x 编译器）。封装动态会话生命周期、双子层热切换、多层级筛选器下发、`CidrV4`/`CidrV6` 解析与高权重子层枚举审计。不包含任何 UI 或 Clash 业务配置逻辑。 |
-| [Clash-Kill-Switch.ps1](Clash-Kill-Switch.ps1) | 编排层与 CLI 入口。管理 UAC 检查、双互斥锁、动态核心二进制发现、`settings.json` 持久化、Clash 命名管道与 YAML 只读解析、DHCP 服务器探测以及对外统一的 `Start-Protection` / `Invoke-ProtectionProbe` / `Get-SublayerAuditSummary`。 |
-| [Tray.ps1](Tray.ps1) | 纯 WinForms 控制面板与系统托盘逻辑，由 `Clash-Kill-Switch.ps1 -Tray` 在同一脚本作用域点源（dot-source）运行。严禁在后台线程直接操作 WFP 会话或互斥锁——`WaitOne(0)` 与 `ReleaseMutex()` 必须在同一 WinForms UI 线程执行。 |
-| [TrayEntry.ps1](TrayEntry.ps1) | 托盘启动包装器，捕获异常并通过弹窗提示用户，供 [打开断线保护.vbs](打开断线保护.vbs) 调用。 |
+| [Clash-Kill-Switch.ps1](Clash-Kill-Switch.ps1) | 编排层与 CLI 入口。管理 UAC 检查、双互斥锁、动态核心二进制发现、`settings.json` 持久化、Clash 命名管道/HTTP 与 YAML 只读解析（统一要求锁定上游时必须处于 `GLOBAL` 且禁止 `DIRECT`）、控制器漂移检测、DHCP 服务器探测以及对外统一的 `Start-Protection` / `Invoke-ProtectionProbe` / `Get-SublayerAuditSummary`。 |
+| [Tray.ps1](Tray.ps1) | 纯 WinForms 控制面板与系统托盘逻辑，由 `Clash-Kill-Switch.ps1 -Tray` 点源运行（支持可选 `-AutoEnable`）。严禁在后台线程直接操作 WFP 会话或互斥锁——`WaitOne(0)` 与 `ReleaseMutex()` 必须在同一持久 Worker Runspace 线程执行；9 秒控制器只读巡检使用独立只读 Runspace 异步执行，告警时不关闭 WFP。 |
+| [TrayEntry.ps1](TrayEntry.ps1) | 托盘启动包装器，支持可选 `-AutoEnable` 并捕获异常弹窗提示用户，供 [打开断线保护.vbs](打开断线保护.vbs) 调用（默认不传 `-AutoEnable`）。 |
 | `settings.json` | 首次在 UI 修改开关后自动生成，仅存布尔偏好与用户手填的 `ExtraAllowedIps`。**绝对不要把动态解析出的公网代理节点 IP 写入磁盘或日志文件。** |
 
 ### 2. WFP 分层、子层权重与仲裁规则
@@ -150,7 +157,7 @@ Mihomo YAML 必须配置 Windows 本地命名管道 `external-controller-pipe`�
 ### 4. 上游节点解析链条协议（只读）
 - 动态枚举 `\\.\pipe\*verge-mihomo*`（必要时回退读 `clash-verge.yaml` 中的 `external-controller-pipe`）。
 - 请求 `GET /proxies` 并按 **原始字节流** 解码 `Transfer-Encoding: chunked`（防止含中文节点名的多字节 UTF-8 字符按字符长度截断出错）。
-- 从 `GLOBAL` 递归追踪 `.now` 与非空 `dialer-proxy`（支持 `Selector` / `URLTest` / `Fallback` / `LoadBalance` / `Relay`），提取最终直接触网（无 `dialer-proxy`）的叶子节点名称，再从 `clash-verge.yaml` / `config.yaml` / `proxy_providers/*.yaml`（同时支持多行块语法与单行 `{ ... }` 流式语法）提取 `server` 并解析 IP。
+- 从 `GLOBAL` 递归追踪 `Selector` 组的 `.now` 与非空 `dialer-proxy`（若链路上出现 `Fallback` / `URLTest` / `LoadBalance` / `Relay` / `Smart` 或空选择则直接拒绝），提取唯一直接触网（无 `dialer-proxy`）的叶子节点名称，再从 `clash-verge.yaml` / `config.yaml` / `proxy_providers/*.yaml`（同时支持多行块语法与单行 `{ ... }` 流式语法）提取 `server` 并解析 IP。
 
 ### 5. 二次修改时严禁破坏的约束（红线）
 1. **保持纯动态 WFP 会话**：不要把本保护改造成持久化的 `netsh`、`New-NetFirewallRule` 永久规则、永久改写物理网卡路由或持久禁用 `ms_tcpip6`——一旦宿主脚本崩溃会造成断网难恢复。
