@@ -1,4 +1,4 @@
-# Windows Mihomo / Clash Kill Switch（便携候选版 v1.1.0-rc2）
+# Windows Mihomo / Clash Kill Switch（便携候选版 v1.1.0-rc4）
 
 这是一个使用 Windows Filtering Platform（WFP）动态规则防止代理上游断开或 TUN 消失后，本机流量经物理网卡直连泄露的 Windows 托盘工具。
 

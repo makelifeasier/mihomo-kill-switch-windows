@@ -28,7 +28,7 @@ namespace MihomoKillSwitchSetup
 
         internal static string AppTitle { get { return IsZh ? "Mihomo 断线保护" : "Mihomo Kill Switch"; } }
         internal static string SetupTitle { get { return IsZh ? "Mihomo 断线保护 安装向导" : "Mihomo Kill Switch Setup"; } }
-        internal static string Subtitle { get { return IsZh ? "Windows WFP 内核级防直连保护 · v1.0.0" : "Windows WFP Kernel-Level Leak Protection · v1.0.0"; } }
+        internal static string Subtitle { get { return IsZh ? "Windows WFP 内核级防直连保护 · v1.1.0-rc4" : "Windows WFP Kernel-Level Leak Protection · v1.1.0-rc4"; } }
         internal static string Desc { get { return IsZh ? "为 Clash Verge Rev / Mihomo Party / FlClash / Nyanpasu 提供断网不直连、策略组防回落及开机自启托盘。" : "Prevents direct traffic leaks on TUN drop or node fallback for Clash Verge Rev, Mihomo Party, FlClash, and Nyanpasu."; } }
         internal static string PathLabel { get { return IsZh ? "安装位置（受保护目录）" : "Install Location (Protected Directory)"; } }
         internal static string Browse { get { return IsZh ? "浏览..." : "Browse..."; } }
@@ -92,11 +92,14 @@ namespace MihomoKillSwitchSetup
         private Button cancelBtn;
         private ProgressRing ring;
         private Label statusLbl;
+        private SizeF displayScale;
         private bool finished = false;
         private string installedDir = "";
 
         public SetupForm()
         {
+            SuspendLayout();
+            AutoScaleMode = AutoScaleMode.None;
             Text = L10n.SetupTitle;
             ClientSize = new Size(540, 412);
             BackColor = WinBg;
@@ -104,7 +107,7 @@ namespace MihomoKillSwitchSetup
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
-            Font = new Font("Microsoft YaHei UI", 9f);
+            Font = new Font(L10n.IsZh ? "Microsoft YaHei UI" : "Segoe UI", 10f);
             Icon = LoadEmbeddedIcon() ?? SystemIcons.Shield;
 
             HandleCreated += (s, e) =>
@@ -113,6 +116,17 @@ namespace MihomoKillSwitchSetup
             };
 
             BuildUi();
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                displayScale = new SizeF(g.DpiX / 96f, g.DpiY / 96f);
+            Scale(displayScale);
+            ResumeLayout(true);
+        }
+
+        private void SetScaledBounds(Control control, int x, int y, int width, int height)
+        {
+            control.Bounds = Rectangle.Round(new RectangleF(
+                x * displayScale.Width, y * displayScale.Height,
+                width * displayScale.Width, height * displayScale.Height));
         }
 
         private static Icon LoadEmbeddedIcon()
@@ -162,7 +176,7 @@ namespace MihomoKillSwitchSetup
         {
             Panel header = new Panel { BackColor = CardBg };
             header.SetBounds(0, 0, 540, 74);
-            header.Paint += (s, e) => { using (Pen p = new Pen(BorderCol, 1f)) e.Graphics.DrawLine(p, 0, 73, 540, 73); };
+            header.Paint += (s, e) => { using (Pen p = new Pen(BorderCol, 1f)) e.Graphics.DrawLine(p, 0, header.Height - 1, header.Width, header.Height - 1); };
             Controls.Add(header);
 
             PictureBox pic = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, Image = CreateShieldBitmap() };
@@ -173,12 +187,12 @@ namespace MihomoKillSwitchSetup
             title.SetBounds(66, 14, 450, 26);
             header.Controls.Add(title);
 
-            Label sub = new Label { Text = L10n.Subtitle, Font = new Font(Font.FontFamily, 8.75f), ForeColor = TextMuted };
+            Label sub = new Label { Text = L10n.Subtitle, Font = new Font(Font.FontFamily, 10f), ForeColor = TextMuted };
             sub.SetBounds(67, 42, 450, 20);
             header.Controls.Add(sub);
 
             Label desc = new Label { Text = L10n.Desc, ForeColor = TextMuted };
-            desc.SetBounds(22, 86, 496, 34);
+            desc.SetBounds(22, 84, 496, 42);
             Controls.Add(desc);
 
             Panel pathCard = new Panel { BackColor = CardBg };
@@ -312,7 +326,7 @@ namespace MihomoKillSwitchSetup
             chkDesktop.Enabled = false;
             chkStartMenu.Enabled = false;
             ring.Visible = true;
-            statusLbl.SetBounds(42, 365, 276, 20);
+            SetScaledBounds(statusLbl, 42, 365, 276, 20);
             statusLbl.ForeColor = TextPrimary;
             statusLbl.Text = L10n.Installing;
 
@@ -327,20 +341,20 @@ namespace MihomoKillSwitchSetup
                 finished = true;
                 spin.Stop();
                 ring.Visible = false;
-                statusLbl.SetBounds(20, 365, 296, 20);
+                SetScaledBounds(statusLbl, 20, 365, 296, 20);
                 statusLbl.ForeColor = OkGreen;
                 statusLbl.Text = L10n.InstallOk;
                 installBtn.Text = L10n.BtnClose;
                 installBtn.Enabled = true;
                 cancelBtn.Visible = false;
-                installBtn.SetBounds(420, 358, 100, 34);
+                SetScaledBounds(installBtn, 420, 358, 100, 34);
                 MessageBox.Show(this, L10n.InstallOk + "\n" + L10n.InstallSubOk, L10n.SetupTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
                 spin.Stop();
                 ring.Visible = false;
-                statusLbl.SetBounds(20, 365, 296, 20);
+                SetScaledBounds(statusLbl, 20, 365, 296, 20);
                 statusLbl.ForeColor = Color.FromArgb(196, 43, 28);
                 statusLbl.Text = ex.Message;
                 installBtn.Enabled = true;
@@ -478,7 +492,7 @@ namespace MihomoKillSwitchSetup
                     using (RegistryKey key = Registry.LocalMachine.CreateSubKey(Program.UninstallRegPath))
                     {
                         key.SetValue("DisplayName", L10n.AppTitle);
-                        key.SetValue("DisplayVersion", "1.1.0-rc2");
+                        key.SetValue("DisplayVersion", "1.1.0-rc4");
                         key.SetValue("Publisher", "Mihomo Kill Switch");
                         key.SetValue("InstallLocation", targetDir);
                         key.SetValue("DisplayIcon", icoPath);

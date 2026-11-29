@@ -56,7 +56,7 @@ $state = @{
 }
 
 $appName = T 'Mihomo 断线保护' 'Mihomo Kill Switch'
-$appVersion = '1.1.0-rc2'
+$appVersion = '1.1.0-rc4'
 $clientLabel = if ($MihomoConfig) {
     T '通用 Mihomo 配置' 'Custom Mihomo Config'
 } elseif (Test-Path -LiteralPath (Join-Path $env:APPDATA 'mihomo-party')) {
@@ -117,8 +117,7 @@ $form.KeyPreview = $true
 $uiFont = New-AppearanceFont $appearance.Font $appearance.Size $script:IsZh
 $form.Font = $uiFont
 $form.SuspendLayout()
-$form.AutoScaleDimensions = [Drawing.SizeF]::new(96, 96)
-$form.AutoScaleMode = 'Dpi'
+$form.AutoScaleMode = 'None'
 $form.AccessibleName = $appName
 $secondaryFontSize = [Math]::Max(9, $appearance.Size - 1)
 $detailsTip = [Windows.Forms.ToolTip]::new()
@@ -1399,7 +1398,6 @@ $tunTimer.Add_Tick({
 
 $script:AutoEnableAttempted = $false
 $form.Add_Shown({
-    $appearanceHint.Width = $previewLabel.Width
     if (!$AutoEnable -or $script:AutoEnableAttempted) { return }
     $script:AutoEnableAttempted = $true
     if ($null -ne $state.Session -or $null -ne $pendingAction.Pipeline) { return }
@@ -1416,6 +1414,13 @@ $form.Add_Shown({
 try {
     Update-TrayState
     $trayIcon.Visible = $true
+    # Bounds are authored at 96 DPI. Scale once after all controls have been attached.
+    $graphics = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+    try {
+        $form.Scale([Drawing.SizeF]::new($graphics.DpiX / 96.0, $graphics.DpiY / 96.0))
+    } finally {
+        $graphics.Dispose()
+    }
     $form.ResumeLayout($true)
     [Windows.Forms.Application]::Run($form)
 } finally {
