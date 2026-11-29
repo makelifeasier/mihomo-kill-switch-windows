@@ -155,25 +155,61 @@ function Resolve-EffectiveSettings {
     return $s
 }
 
-function Get-ClashAppDataDir {
-    $candidates = @(
-        (Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'),
-        (Join-Path $env:APPDATA 'clash-verge'),
-        (Join-Path $env:APPDATA 'mihomo-party'),
-        (Join-Path $env:APPDATA 'FlClash'),
-        (Join-Path $env:APPDATA 'clash-nyanpasu')
-    )
-    foreach ($dir in $candidates) {
-        if (Test-Path -LiteralPath $dir) { return $dir }
+function Test-ProtectedExecutableDirectory([string]$DirPath) {
+    if ([string]::IsNullOrWhiteSpace($DirPath) -or !(Test-Path -LiteralPath $DirPath -PathType Container)) { return $false }
+    $cur = Get-Item -LiteralPath $DirPath -Force
+    while ($null -ne $cur) {
+        if (($cur.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        $cur = $cur.Parent
     }
-    return $null
+    $acl = Get-Acl -LiteralPath $DirPath
+    $allowedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $writeMask = [System.Security.AccessControl.FileSystemRights]::WriteData -bor
+                 [System.Security.AccessControl.FileSystemRights]::AppendData -bor
+                 [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+                 [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+                 [System.Security.AccessControl.FileSystemRights]::Delete -bor
+                 [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+                 [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor
+                 [System.Security.AccessControl.FileSystemRights]::ChangePermissions
+    foreach ($ace in $acl.Access) {
+        if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        if (($ace.FileSystemRights -band $writeMask) -eq 0) { continue }
+        try {
+            $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            if ($allowedSids -notcontains $sid) { return $false }
+        } catch { return $false }
+    }
+    return $true
+}
+
+function Get-ClashAppDataDir {
+    $clientDefs = @(
+        @{ Name = 'Verge'; Dir = (Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'); PipePat = 'verge-mihomo'; Cfg = 'clash-verge.yaml' },
+        @{ Name = 'VergeLegacy'; Dir = (Join-Path $env:APPDATA 'clash-verge'); PipePat = 'verge-mihomo'; Cfg = 'clash-verge.yaml' },
+        @{ Name = 'MihomoParty'; Dir = (Join-Path $env:APPDATA 'mihomo-party'); PipePat = 'mihomo-party'; Cfg = 'config.yaml' },
+        @{ Name = 'FlClash'; Dir = (Join-Path $env:APPDATA 'FlClash'); PipePat = 'flclash'; Cfg = 'config.yaml' },
+        @{ Name = 'Nyanpasu'; Dir = (Join-Path $env:APPDATA 'clash-nyanpasu'); PipePat = 'clash-nyanpasu|nyanpasu'; Cfg = 'config.yaml' }
+    )
+    $present = @($clientDefs | Where-Object { Test-Path -LiteralPath $_.Dir })
+    if ($present.Count -eq 0) { return $null }
+    if ($present.Count -eq 1) { return $present[0].Dir }
+    $pipes = @([System.IO.Directory]::GetFiles('\\.\pipe\') | ForEach-Object { $_ -replace '^\\\\\.\\pipe\\', '' })
+    $active = @($present | Where-Object { $pat = $_.PipePat; @($pipes | Where-Object { $_ -match $pat }).Count -gt 0 })
+    if ($active.Count -eq 1) { return $active[0].Dir }
+    if ($active.Count -gt 1) { throw 'Multiple active Mihomo clients detected. Specify -MihomoConfig and -ClashExe explicitly.' }
+    return $present[0].Dir
 }
 
 function Resolve-MihomoPipeName {
+    $appDir = Get-ClashAppDataDir
+    $pipeFilter = if ($appDir -match 'mihomo-party') { 'mihomo-party|mihomo' }
+        elseif ($appDir -match 'FlClash') { 'flclash|mihomo' }
+        elseif ($appDir -match 'clash-nyanpasu') { 'clash-nyanpasu|nyanpasu|mihomo' }
+        else { 'verge-mihomo' }
     $pipes = @([System.IO.Directory]::GetFiles('\\.\pipe\') |
         ForEach-Object { $_ -replace '^\\\\\.\\pipe\\', '' } |
-        Where-Object { $_ -match '(?i)verge-mihomo|mihomo-party|clash-nyanpasu|flclash|mihomo' })
-    $appDir = Get-ClashAppDataDir
+        Where-Object { $_ -match "(?i)$pipeFilter" })
     if ($appDir) {
         foreach ($cfgName in @('clash-verge.yaml', 'config.yaml', 'mihomo.yaml')) {
             $yamlPath = Join-Path $appDir $cfgName
@@ -685,22 +721,24 @@ function Get-DiscoveredProxyExecutables {
             Join-Path $env:ProgramFiles 'Clash Verge'
         }
         $serviceDir = Join-Path $env:ProgramData 'clash-verge-service\cores'
-        foreach ($candidate in @(
-            $ClashExe,
-            (Join-Path $programFilesDir 'verge-mihomo-alpha.exe'),
-            (Join-Path $serviceDir 'verge-mihomo.exe'),
-            (Join-Path $serviceDir 'verge-mihomo-alpha.exe'),
-            (Join-Path $env:LOCALAPPDATA 'Programs\mihomo-party\resources\sidecar\mihomo.exe'),
-            (Join-Path $env:LOCALAPPDATA 'Programs\mihomo-party\resources\sidecar\mihomo-alpha.exe'),
-            (Join-Path $env:ProgramFiles 'Mihomo Party\resources\sidecar\mihomo.exe')
-        )) {
+        $detectedAppDir = Get-ClashAppDataDir
+        $candidateList = if ($detectedAppDir -match 'mihomo-party') {
+            @(
+                (Join-Path $env:LOCALAPPDATA 'Programs\mihomo-party\resources\sidecar\mihomo.exe'),
+                (Join-Path $env:LOCALAPPDATA 'Programs\mihomo-party\resources\sidecar\mihomo-alpha.exe'),
+                (Join-Path $env:ProgramFiles 'Mihomo Party\resources\sidecar\mihomo.exe')
+            )
+        } else {
+            @(
+                $ClashExe,
+                (Join-Path $programFilesDir 'verge-mihomo-alpha.exe'),
+                (Join-Path $serviceDir 'verge-mihomo.exe'),
+                (Join-Path $serviceDir 'verge-mihomo-alpha.exe')
+            )
+        }
+        foreach ($candidate in $candidateList) {
             if (![string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
                 $targets.Add($candidate)
-            }
-        }
-        if ($targets.Count -eq 0) {
-            Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(?:verge-mihomo(?:-alpha)?|mihomo(?:-windows-[\w.-]+)?|clash-meta)$' } | ForEach-Object {
-                try { if ($_.Path -and (Test-Path -LiteralPath $_.Path)) { $targets.Add($_.Path) } } catch { }
             }
         }
     }
@@ -756,7 +794,7 @@ function New-KillSwitchOptionsFromSettings([hashtable]$Settings, [uint32]$TunIfI
     $upstreamSummary = 'Unpinned (all proxy core destinations allowed)'
     $upstreamFingerprint = ''
     if ($opts.PinUpstreamIps) {
-        $requiredTun = if ($MihomoConfig) { $TunAlias } else { '' }
+        $requiredTun = $TunAlias
         $res = Get-UpstreamResolution $Settings.ExtraAllowedIps $opts.BlockPhysicalIpv6 $requiredTun
         if (!$res.Success) {
             throw "Cannot pin upstream node IPs: $($res.Error)"

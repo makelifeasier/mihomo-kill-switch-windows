@@ -5,6 +5,8 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+$script:IsZh = [System.Globalization.CultureInfo]::CurrentUICulture.Name.StartsWith('zh', [System.StringComparison]::OrdinalIgnoreCase)
+function T([string]$zh, [string]$en) { if ($script:IsZh) { return $zh } else { return $en } }
 
 $savedSettings = Get-KillSwitchSettings
 $state = @{
@@ -18,15 +20,15 @@ $state = @{
     ControllerDriftReason = ''
     ControllerCheckTick   = 0
     SessionGeneration     = 0
-    LastResult            = '尚无操作记录'
-    UpstreamSummary       = '点击开启或校验时解析当前固定节点'
+    LastResult            = (T '尚无操作记录' 'No actions yet')
+    UpstreamSummary       = (T '点击开启或校验时解析当前固定节点' 'Resolved when protection is enabled or validated')
     AuditSummary          = (Get-SublayerAuditSummary).Summary
 }
 
-$appName = 'Mihomo 断线保护'
+$appName = T 'Mihomo 断线保护' 'Mihomo Kill Switch'
 $appVersion = '1.0.0'
 $clientLabel = if ($MihomoConfig) {
-    '通用 Mihomo 配置'
+    T '通用 Mihomo 配置' 'Custom Mihomo Config'
 } elseif (Test-Path -LiteralPath (Join-Path $env:APPDATA 'mihomo-party')) {
     if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev')) { 'Clash Verge Rev' } else { 'Mihomo Party' }
 } elseif (Test-Path -LiteralPath (Join-Path $env:APPDATA 'FlClash')) {
@@ -185,9 +187,9 @@ $headerPanel.Controls.Add($versionLabel)
 
 $tabs = [Windows.Forms.TabControl]::new()
 $tabs.SetBounds(20, 86, 580, 394)
-$homePage = [Windows.Forms.TabPage]::new('保护')
-$optionsPage = [Windows.Forms.TabPage]::new('防护选项')
-$diagnosticsPage = [Windows.Forms.TabPage]::new('诊断')
+$homePage = [Windows.Forms.TabPage]::new((T '保护' 'Protection'))
+$optionsPage = [Windows.Forms.TabPage]::new((T '防护选项' 'Options'))
+$diagnosticsPage = [Windows.Forms.TabPage]::new((T '诊断' 'Diagnostics'))
 foreach ($page in @($homePage, $optionsPage, $diagnosticsPage)) {
     $page.BackColor = $winBg
     $tabs.TabPages.Add($page)
@@ -205,7 +207,7 @@ $statusAccentBar.BackColor = $idleSlate
 $statusGroup.Controls.Add($statusAccentBar)
 
 $statusCaption = [Windows.Forms.Label]::new()
-$statusCaption.Text = '当前防护状态'
+$statusCaption.Text = T '当前防护状态' 'Protection Status'
 $statusCaption.ForeColor = $textMuted
 $statusCaption.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.5)
 $statusCaption.SetBounds(20, 14, 200, 18)
@@ -241,7 +243,7 @@ Set-SecondaryButtonStyle $applyBtn
 $applyBtn.SetBounds(201, 210, 170, 40)
 $homePage.Controls.Add($applyBtn)
 $hideBtn = [Windows.Forms.Button]::new()
-$hideBtn.Text = '收起到托盘'
+$hideBtn.Text = T '收起到托盘' 'Hide to Tray'
 Set-SecondaryButtonStyle $hideBtn
 $hideBtn.SetBounds(388, 210, 170, 40)
 $hideBtn.Add_Click({ $form.Hide() })
@@ -253,59 +255,60 @@ $optsGroup.SetBounds(12, 10, 548, 348)
 $optionsPage.Controls.Add($optsGroup)
 
 $coreOptsCard = [Windows.Forms.Panel]::new()
-$coreOptsCard.SetBounds(2, 4, 542, 224)
+$coreOptsCard.SetBounds(2, 4, 542, 232)
 Set-CardChrome $coreOptsCard
 $optsGroup.Controls.Add($coreOptsCard)
 
 $coreOptsTitle = [Windows.Forms.Label]::new()
-$coreOptsTitle.Text = '核心防护规则'
+$coreOptsTitle.Text = T '核心防护规则' 'Core Protection Rules'
 $coreOptsTitle.Font = [Drawing.Font]::new($form.Font.FontFamily, 9, [Drawing.FontStyle]::Bold)
 $coreOptsTitle.ForeColor = $textPrimary
 $coreOptsTitle.SetBounds(14, 10, 200, 20)
 $coreOptsCard.Controls.Add($coreOptsTitle)
 
 $chkPinUpstream = [Windows.Forms.CheckBox]::new()
-$chkPinUpstream.Text = '限制代理只连接已识别的上游 IP（严格模式，要求 GLOBAL 固定节点）'
+$chkPinUpstream.Text = T '限制代理只连接已识别的上游 IP（严格模式，要求 GLOBAL 固定节点）' 'Pin proxy to resolved upstream IPs (Strict: GLOBAL fixed node)'
 $chkPinUpstream.Checked = [bool]$savedSettings.PinUpstreamIps
-$chkPinUpstream.SetBounds(14, 34, 514, 22)
+$chkPinUpstream.SetBounds(14, 34, 518, 22)
+$detailsTip.SetToolTip($chkPinUpstream, $chkPinUpstream.Text)
 $coreOptsCard.Controls.Add($chkPinUpstream)
 
 $chkPacketLayer = [Windows.Forms.CheckBox]::new()
-$chkPacketLayer.Text = '启用传输层和 IP 包层拦截'
+$chkPacketLayer.Text = T '启用传输层和 IP 包层拦截' 'Enable transport and IP packet layer blocking'
 $chkPacketLayer.Checked = ([bool]$savedSettings.PacketLayerLock -and $chkPinUpstream.Checked)
-$chkPacketLayer.SetBounds(14, 60, 514, 22)
+$chkPacketLayer.SetBounds(14, 60, 518, 22)
 $coreOptsCard.Controls.Add($chkPacketLayer)
 
 $packetHint = [Windows.Forms.Label]::new()
 $packetHint.ForeColor = $textMuted
 $packetHint.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.25)
-$packetHint.Text = '传输层和 IP 包层拦截需要锁定上游 IP。'
-$packetHint.SetBounds(34, 84, 494, 30)
+$packetHint.Text = T '传输层和 IP 包层拦截需要锁定上游 IP。' 'Transport & IP packet blocking requires upstream IP pinning.'
+$packetHint.SetBounds(34, 84, 496, 38)
 $coreOptsCard.Controls.Add($packetHint)
 
 $chkBlockIpv6 = [Windows.Forms.CheckBox]::new()
-$chkBlockIpv6.Text = '阻止物理网卡访问公网 IPv6'
+$chkBlockIpv6.Text = T '阻止物理网卡访问公网 IPv6' 'Block public IPv6 on physical adapters'
 $chkBlockIpv6.Checked = [bool]$savedSettings.BlockPhysicalIpv6
-$chkBlockIpv6.SetBounds(14, 118, 514, 22)
+$chkBlockIpv6.SetBounds(14, 126, 518, 22)
 $coreOptsCard.Controls.Add($chkBlockIpv6)
 
 $chkAllowLan = [Windows.Forms.CheckBox]::new()
-$chkAllowLan.Text = '允许局域网直连（仍拦截 53 端口 DNS）'
+$chkAllowLan.Text = T '允许局域网直连（仍拦截 53 端口 DNS）' 'Allow LAN direct traffic (still blocks DNS port 53)'
 $chkAllowLan.Checked = [bool]$savedSettings.AllowLan
-$chkAllowLan.SetBounds(14, 144, 514, 22)
+$chkAllowLan.SetBounds(14, 152, 518, 22)
 $coreOptsCard.Controls.Add($chkAllowLan)
 
 $extraLabel = [Windows.Forms.Label]::new()
-$extraLabel.Text = '额外放行 IP / CIDR（可选，用逗号或空格分隔）'
+$extraLabel.Text = T '额外放行 IP / CIDR（可选，用逗号或空格分隔）' 'Extra allowed IPs / CIDRs (optional, comma or space separated)'
 $extraLabel.ForeColor = $textMuted
 $extraLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.5)
-$extraLabel.SetBounds(14, 171, 514, 18)
+$extraLabel.SetBounds(14, 179, 514, 18)
 $coreOptsCard.Controls.Add($extraLabel)
 
 $extraBox = [Windows.Forms.TextBox]::new()
 $extraBox.Text = ($savedSettings.ExtraAllowedIps -join ', ')
 $extraBox.BorderStyle = 'FixedSingle'
-$extraBox.SetBounds(14, 191, 514, 24)
+$extraBox.SetBounds(14, 199, 514, 24)
 $extraBox.AccessibleName = '额外放行 IP 或 CIDR'
 $coreOptsCard.Controls.Add($extraBox)
 
@@ -315,27 +318,27 @@ $initAutoStart = ($null -ne $existingAutoTask)
 $initAutoEnable = ($initAutoStart -and ($existingAutoTask.Actions[0].Arguments -match '(?i)-AutoEnable\b'))
 
 $startupCard = [Windows.Forms.Panel]::new()
-$startupCard.SetBounds(2, 236, 542, 74)
+$startupCard.SetBounds(2, 242, 542, 74)
 Set-CardChrome $startupCard
 $optsGroup.Controls.Add($startupCard)
 
 $chkAutoStart = [Windows.Forms.CheckBox]::new()
-$chkAutoStart.Text = '登录 Windows 时自动启动托盘（高权限计划任务）'
+$chkAutoStart.Text = T '登录 Windows 时自动启动托盘（高权限计划任务）' 'Auto-start tray at sign-in (elevated task)'
 $chkAutoStart.Checked = $initAutoStart
-$chkAutoStart.SetBounds(14, 12, 514, 22)
+$chkAutoStart.SetBounds(14, 12, 518, 22)
 $startupCard.Controls.Add($chkAutoStart)
 
 $chkAutoEnableOnStart = [Windows.Forms.CheckBox]::new()
-$chkAutoEnableOnStart.Text = '启动托盘后自动开启断线保护（需先开 Clash TUN）'
+$chkAutoEnableOnStart.Text = T '启动托盘后自动开启断线保护（需先开 Clash TUN）' 'Auto-enable protection on launch (requires Clash TUN)'
 $chkAutoEnableOnStart.Checked = $initAutoEnable
 $chkAutoEnableOnStart.Enabled = $initAutoStart
-$chkAutoEnableOnStart.SetBounds(34, 40, 494, 22)
+$chkAutoEnableOnStart.SetBounds(34, 40, 498, 22)
 $startupCard.Controls.Add($chkAutoEnableOnStart)
 
 $optionsApplyBtn = [Windows.Forms.Button]::new()
-$optionsApplyBtn.Text = '应用更改'
+$optionsApplyBtn.Text = T '应用更改' 'Apply Changes'
 Set-SecondaryButtonStyle $optionsApplyBtn
-$optionsApplyBtn.SetBounds(382, 316, 162, 30)
+$optionsApplyBtn.SetBounds(382, 322, 162, 30)
 $optsGroup.Controls.Add($optionsApplyBtn)
 
 $auditGroup = [Windows.Forms.Panel]::new()
@@ -344,7 +347,7 @@ Set-CardChrome $auditGroup
 $diagnosticsPage.Controls.Add($auditGroup)
 
 $auditTitle = [Windows.Forms.Label]::new()
-$auditTitle.Text = '防火墙子层与规则检查'
+$auditTitle.Text = T '防火墙子层与规则检查' 'WFP Sublayer & Filter Audit'
 $auditTitle.Font = [Drawing.Font]::new($form.Font.FontFamily, 9, [Drawing.FontStyle]::Bold)
 $auditTitle.ForeColor = $textPrimary
 $auditTitle.SetBounds(16, 12, 260, 20)
@@ -358,7 +361,7 @@ foreach ($label in @($statusLabel, $statusHint, $upstreamLabel, $auditLabel)) {
     $label.AutoEllipsis = $true
 }
 $validateBtn = [Windows.Forms.Button]::new()
-$validateBtn.Text = '校验规则'
+$validateBtn.Text = T '校验规则' 'Validate'
 Set-SecondaryButtonStyle $validateBtn
 $validateBtn.SetBounds(14, 158, 170, 38)
 $diagnosticsPage.Controls.Add($validateBtn)
@@ -367,18 +370,18 @@ Set-SecondaryButtonStyle $probeBtn
 $probeBtn.SetBounds(201, 158, 170, 38)
 $diagnosticsPage.Controls.Add($probeBtn)
 $auditBtn = [Windows.Forms.Button]::new()
-$auditBtn.Text = '刷新规则巡检'
+$auditBtn.Text = T '刷新规则巡检' 'Refresh Audit'
 Set-SecondaryButtonStyle $auditBtn
 $auditBtn.SetBounds(388, 158, 170, 38)
 $diagnosticsPage.Controls.Add($auditBtn)
 $copyBtn = [Windows.Forms.Button]::new()
-$copyBtn.Text = '复制诊断信息'
+$copyBtn.Text = T '复制诊断信息' 'Copy Diagnostics'
 Set-SecondaryButtonStyle $copyBtn
 $copyBtn.SetBounds(14, 210, 170, 34)
 $diagnosticsPage.Controls.Add($copyBtn)
 
 $checkUpdateBtn = [Windows.Forms.Button]::new()
-$checkUpdateBtn.Text = '检查更新'
+$checkUpdateBtn.Text = T '检查更新' 'Check Updates'
 Set-SecondaryButtonStyle $checkUpdateBtn
 $checkUpdateBtn.SetBounds(201, 210, 170, 34)
 $diagnosticsPage.Controls.Add($checkUpdateBtn)
@@ -456,7 +459,7 @@ $progressLabel.ForeColor = $textMuted
 $progressLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.75)
 $progressLabel.TextAlign = 'MiddleLeft'
 $progressLabel.AutoEllipsis = $true
-$progressLabel.Text = '就绪'
+$progressLabel.Text = T '就绪' 'Ready'
 $form.Controls.Add($progressLabel)
 
 function Show-ActionStage([string]$message) {
@@ -472,14 +475,14 @@ $detailsTip.SetToolTip($copyBtn, '复制状态摘要和最近一次操作结果�
 
 # --- Tray icon & context menu ---
 $menu = [Windows.Forms.ContextMenuStrip]::new()
-$openItem = $menu.Items.Add('打开控制面板')
-$toggleItem = $menu.Items.Add('开启保护')
-$applyItem = $menu.Items.Add('应用 / 刷新节点')
-$probeItem = $menu.Items.Add('探活测试')
+$openItem = $menu.Items.Add((T '打开控制面板' 'Open Control Panel'))
+$toggleItem = $menu.Items.Add((T '开启保护' 'Enable Protection'))
+$applyItem = $menu.Items.Add((T '应用 / 刷新节点' 'Apply / Refresh'))
+$probeItem = $menu.Items.Add((T '探活测试' 'Probe Connection'))
 [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
-$updateItem = $menu.Items.Add('检查更新')
-$restartItem = $menu.Items.Add('重启托盘')
-$exitItem = $menu.Items.Add('退出')
+$updateItem = $menu.Items.Add((T '检查更新' 'Check for Updates'))
+$restartItem = $menu.Items.Add((T '重启托盘' 'Restart Tray'))
+$exitItem = $menu.Items.Add((T '退出' 'Exit'))
 
 $trayIcon = [Windows.Forms.NotifyIcon]::new()
 $trayIcon.Icon = $form.Icon
@@ -514,13 +517,13 @@ function Update-UiDependencies {
         $chkPacketLayer.Enabled = $false
         $extraBox.Enabled = $false
         $packetHint.ForeColor = $errRed
-        $packetHint.Text = '高风险警告：已停用包层拦截，无法阻止 Clash DIRECT 回退、既有直连(conntrack)或底层旁路。'
-        $detailsTip.SetToolTip($packetHint, '未锁定上游 IP 时，传输层与 IP 包层拦截自动停用；无法阻止 Clash DIRECT 回退、已建立直连套接字(conntrack)或绕过连接层的包。')
+        $packetHint.Text = T '高风险警告：已停用包层拦截，无法阻止 Clash DIRECT 回退、既有直连(conntrack)或底层旁路。' 'High Risk: Packet-layer blocking disabled; cannot stop Clash DIRECT fallback or existing connections.'
+        $detailsTip.SetToolTip($packetHint, $packetHint.Text)
     } else {
         $chkPacketLayer.Enabled = $true
         $extraBox.Enabled = $true
         $packetHint.ForeColor = $textMuted
-        $packetHint.Text = '传输层和 IP 包层拦截需要锁定上游 IP。'
+        $packetHint.Text = T '传输层和 IP 包层拦截需要锁定上游 IP。' 'Transport & IP packet blocking requires upstream IP pinning.'
         $detailsTip.SetToolTip($packetHint, $packetHint.Text)
     }
 }
@@ -531,7 +534,7 @@ function Update-TrayState {
     $hasProtection = $null -ne $state.Session
     $busy = $null -ne $pendingAction.Pipeline
     $dirty = $hasProtection -and !(Test-SettingsEqual $state.ActiveSettings $uiSettings)
-    $applyBtn.Text = if ($dirty) { '应用更改' } else { '刷新节点' }
+    $applyBtn.Text = if ($dirty) { T '应用更改' 'Apply Changes' } else { T '刷新节点' 'Refresh Node' }
     $applyItem.Text = $applyBtn.Text
     $toggleBtn.Enabled = !$busy
     $toggleItem.Enabled = !$busy
@@ -539,7 +542,7 @@ function Update-TrayState {
     $applyItem.Enabled = $applyBtn.Enabled
     $canApplyOpts = (!$busy) -and ($dirty -or !$hasProtection)
     $optionsApplyBtn.Enabled = $canApplyOpts
-    $optionsApplyBtn.Text = if ($hasProtection) { '应用更改' } else { '保存设置' }
+    $optionsApplyBtn.Text = if ($hasProtection) { T '应用更改' 'Apply Changes' } else { T '保存设置' 'Save Settings' }
     if ($canApplyOpts -and $dirty) {
         $optionsApplyBtn.FlatStyle = 'Flat'
         $optionsApplyBtn.FlatAppearance.BorderSize = 0
@@ -563,7 +566,7 @@ function Update-TrayState {
     $auditBtn.Enabled = !$busy
     $checkUpdateBtn.Enabled = !$busy
     $updateItem.Enabled = !$busy
-    $restartItem.Enabled = !$busy
+    $restartItem.Enabled = !$busy -and !$hasProtection
     $exitItem.Enabled = !$busy
     $optsGroup.Enabled = !$busy
     if ($hasProtection -or $busy) {
@@ -579,82 +582,82 @@ function Update-TrayState {
     }
 
     if ($busy) {
-        $statusLabel.Text = '正在处理'
-        $statusHint.Text = '请等待此操作结束。你仍可以收起窗口。'
+        $statusLabel.Text = T '正在处理' 'Working...'
+        $statusHint.Text = T '请等待此操作结束。你仍可以收起窗口。' 'Please wait for this operation to finish. You can hide this window.'
         $statusLabel.ForeColor = $textPrimary
         $statusAccentBar.BackColor = $accentBlue
         $detailsTip.SetToolTip($statusLabel, $statusLabel.Text)
-        $trayIcon.Text = "$appName · 正在处理"
+        $trayIcon.Text = "$appName · $(T '正在处理' 'Working')"
         return
     }
     if ($null -ne $state.Session) {
         $active = $state.ActiveSettings
         $isStrongest = $active.PinUpstreamIps -and $active.PacketLayerLock -and $active.BlockPhysicalIpv6 -and !$active.AllowLan
         if ($state.TunChanged) {
-            $statusLabel.Text = 'TUN 需要刷新'
-            $statusHint.Text = "检测到 TUN 断开或重建。恢复后点「$($applyBtn.Text)」重新绑定。"
+            $statusLabel.Text = T 'TUN 需要刷新' 'TUN Needs Refresh'
+            $statusHint.Text = T "检测到 TUN 断开或重建。恢复后点「$($applyBtn.Text)」重新绑定。" "TUN adapter changed or restarted. Click $($applyBtn.Text) to rebind."
             $statusLabel.ForeColor = $errRed
             $statusAccentBar.BackColor = $errRed
-            $trayIcon.Text = "$appName · TUN 需要刷新"
+            $trayIcon.Text = "$appName · $(T 'TUN 需要刷新' 'TUN Needs Refresh')"
         } elseif ($state.ControllerDrift) {
-            $statusLabel.Text = '节点或模式已变更'
+            $statusLabel.Text = T '节点或模式已变更' 'Controller Drift Detected'
             $statusHint.Text = $state.ControllerDriftReason
             $statusLabel.ForeColor = $errRed
             $statusAccentBar.BackColor = $errRed
-            $trayIcon.Text = "$appName · 节点或模式已变更"
+            $trayIcon.Text = "$appName · $(T '节点或模式已变更' 'Drift Detected')"
         } elseif (!$active.PinUpstreamIps) {
-            $statusLabel.Text = '保护已开启（高风险模式）'
+            $statusLabel.Text = T '保护已开启（高风险模式）' 'Protected (High-Risk Mode)'
             $statusHint.Text = if ($dirty) {
-                '高风险：未锁定上游 IP 且包层拦截已停用；另有未应用的选项改动。'
+                T '高风险：未锁定上游 IP 且包层拦截已停用；另有未应用的选项改动。' 'High risk: upstream IP pinning & packet blocking disabled; unsaved changes pending.'
             } else {
-                '高风险警告：未锁定上游 IP，包层拦截已停用，无法阻止 Clash DIRECT 回退、既有连接或底层旁路。'
+                T '高风险警告：未锁定上游 IP，包层拦截已停用，无法阻止 Clash DIRECT 回退、既有连接或底层旁路。' 'High risk: upstream IP pinning disabled; cannot prevent Clash DIRECT fallback or bypass.'
             }
             $statusLabel.ForeColor = $warnAmber
             $statusAccentBar.BackColor = $warnAmber
-            $trayIcon.Text = "$appName · 高风险（未锁定上游）"
+            $trayIcon.Text = "$appName · $(T '高风险（未锁定上游）' 'High Risk')"
         } elseif ($dirty) {
-            $statusLabel.Text = '保护已开启'
-            $statusHint.Text = '当前仍使用原设置。点「应用更改」使新选项生效。'
+            $statusLabel.Text = T '保护已开启' 'Protected'
+            $statusHint.Text = T '当前仍使用原设置。点「应用更改」使新选项生效。' 'Using previous settings. Click Apply Changes to update.'
             $statusLabel.ForeColor = $warnAmber
             $statusAccentBar.BackColor = $warnAmber
-            $trayIcon.Text = "$appName · 保护已开启"
+            $trayIcon.Text = "$appName · $(T '保护已开启' 'Protected')"
         } elseif ($isStrongest) {
-            $statusLabel.Text = '保护已开启'
-            $statusHint.Text = '上游 IP 锁定、传输层与包层拦截、物理网卡 IPv6 限制均已开启。'
+            $statusLabel.Text = T '保护已开启' 'Protected'
+            $statusHint.Text = T '上游 IP 锁定、传输层与包层拦截、物理网卡 IPv6 限制均已开启。' 'Upstream IP pinning, transport/packet blocking, and physical IPv6 block are active.'
             $statusLabel.ForeColor = $okGreen
             $statusAccentBar.BackColor = $okGreen
-            $trayIcon.Text = "$appName · 保护已开启"
+            $trayIcon.Text = "$appName · $(T '保护已开启' 'Protected')"
         } else {
-            $statusLabel.Text = '保护已开启'
-            $statusHint.Text = '使用自定义防护选项。可以在「防护选项」查看所选配置。'
+            $statusLabel.Text = T '保护已开启' 'Protected'
+            $statusHint.Text = T '使用自定义防护选项。可以在「防护选项」查看所选配置。' 'Custom protection options active. Review settings in Options tab.'
             $statusLabel.ForeColor = $okGreen
             $statusAccentBar.BackColor = $okGreen
-            $trayIcon.Text = "$appName · 保护已开启"
+            $trayIcon.Text = "$appName · $(T '保护已开启' 'Protected')"
         }
-        $toggleBtn.Text = '关闭保护'
-        $probeBtn.Text = '测试当前连接'
-        $detailsTip.SetToolTip($probeBtn, '通过当前 TUN 请求 Cloudflare，不切换保护规则。')
+        $toggleBtn.Text = T '关闭保护' 'Disable Protection'
+        $probeBtn.Text = T '测试当前连接' 'Probe Connection'
+        $detailsTip.SetToolTip($probeBtn, (T '通过当前 TUN 请求 Cloudflare，不切换保护规则。' 'Probe Cloudflare through the active TUN without changing rules.'))
     } else {
         if (!$uiSettings.PinUpstreamIps) {
-            $statusLabel.Text = '保护未开启（高风险选项）'
-            $statusHint.Text = '高风险警告：未勾选上游 IP 锁定，开启后包层拦截将停用，无法阻止 Clash DIRECT 回退或既有直连。'
+            $statusLabel.Text = T '保护未开启（高风险选项）' 'Unprotected (High-Risk Options)'
+            $statusHint.Text = T '高风险警告：未勾选上游 IP 锁定，开启后包层拦截将停用，无法阻止 Clash DIRECT 回退或既有直连。' 'High risk: upstream IP pinning unchecked; packet blocking will be disabled.'
             $statusLabel.ForeColor = $warnAmber
             $statusAccentBar.BackColor = $warnAmber
         } else {
-            $statusLabel.Text = '保护未开启'
-            $statusHint.Text = '确认 Mihomo 的 TUN 已开启，再点「开启保护」。'
+            $statusLabel.Text = T '保护未开启' 'Protection Off'
+            $statusHint.Text = T '确认 Mihomo 的 TUN 已开启，再点「开启保护」。' 'Ensure Mihomo TUN is enabled, then click Enable Protection.'
             $statusLabel.ForeColor = $textPrimary
             $statusAccentBar.BackColor = $idleSlate
         }
-        $toggleBtn.Text = '开启保护'
-        $probeBtn.Text = '测试开关'
-        $detailsTip.SetToolTip($probeBtn, '通过 Cloudflare 检查开关前、临时开启时和恢复后的连接。')
-        $trayIcon.Text = "$appName · 保护未开启"
+        $toggleBtn.Text = T '开启保护' 'Enable Protection'
+        $probeBtn.Text = T '测试开关' 'Test Switch'
+        $detailsTip.SetToolTip($probeBtn, (T '通过 Cloudflare 检查开关前、临时开启时和恢复后的连接。' 'Test connectivity before, during, and after enabling protection.'))
+        $trayIcon.Text = "$appName · $(T '保护未开启' 'Off')"
     }
     $toggleItem.Text = $toggleBtn.Text
     $probeItem.Text = $probeBtn.Text
-    $upstreamLabel.Text = '直拨上游：' + $state.UpstreamSummary
-    $auditLabel.Text = '防火墙子层：' + $state.AuditSummary
+    $upstreamLabel.Text = (T '直拨上游：' 'Upstream: ') + $state.UpstreamSummary
+    $auditLabel.Text = (T '防火墙子层：' 'WFP Audit: ') + $state.AuditSummary
     foreach ($label in @($statusLabel, $statusHint, $upstreamLabel, $auditLabel)) {
         $detailsTip.SetToolTip($label, $label.Text)
     }
@@ -696,7 +699,7 @@ $chkPacketLayer.Add_CheckedChanged($onOptionChanged)
 $chkBlockIpv6.Add_CheckedChanged($onOptionChanged)
 $chkAllowLan.Add_CheckedChanged($onOptionChanged)
 
-$autoTaskPending = @{ Pipeline = $null; Async = $null; WantStart = $false; WantEnable = $false }
+$autoTaskPending = @{ Pipeline = $null; Async = $null; WantStart = $false; WantEnable = $false; Dirty = $false }
 $autoTaskTimer = [Windows.Forms.Timer]::new()
 $autoTaskTimer.Interval = 40
 $autoTaskTimer.Add_Tick({
@@ -711,15 +714,26 @@ $autoTaskTimer.Add_Tick({
     try {
         [void]$p.EndInvoke($asyncHandle)
         if ($p.HadErrors) { throw [string]$p.Streams.Error[0] }
-        $state.LastResult = if (-not $ws) { '已关闭开机自动启动托盘。' }
-            elseif ($we) { '已设置开机自启托盘并自动开启保护。' }
-            else { '已设置开机自启托盘（默认不自动开启保护）。' }
+        $tNow = Get-ScheduledTask -TaskName $autoStartTaskName -ErrorAction SilentlyContinue
+        $script:SuppressUiEvents = $true
+        try {
+            $chkAutoStart.Checked = ($null -ne $tNow)
+            $chkAutoEnableOnStart.Enabled = ($null -ne $tNow)
+            $chkAutoEnableOnStart.Checked = ($null -ne $tNow -and ($tNow.Actions[0].Arguments -match '(?i)-AutoEnable\b'))
+        } finally { $script:SuppressUiEvents = $false }
+        $state.LastResult = if (-not $ws) { T '已关闭开机自动启动托盘。' 'Auto-start disabled.' }
+            elseif ($we) { T '已设置开机自启托盘并自动开启保护。' 'Auto-start & auto-enable configured.' }
+            else { T '已设置开机自启托盘（默认不自动开启保护）。' 'Auto-start configured (manual enable).' }
         $progressLabel.ForeColor = $okGreen
         Show-ActionStage $state.LastResult
     } catch {
-        [void][Windows.Forms.MessageBox]::Show("更新开机自启任务失败：$($_.Exception.Message)", $appName, 'OK', 'Warning')
+        [void][Windows.Forms.MessageBox]::Show((T "更新开机自启任务失败：$($_.Exception.Message)" "Failed to update auto-start task: $($_.Exception.Message)"), $appName, 'OK', 'Warning')
     } finally {
         $p.Dispose()
+    }
+    if ($autoTaskPending.Dirty) {
+        $autoTaskPending.Dirty = $false
+        & $updateAutoStartTask
     }
 })
 
@@ -728,8 +742,18 @@ $updateAutoStartTask = {
     $wantStart = $chkAutoStart.Checked
     $wantEnable = ($wantStart -and $chkAutoEnableOnStart.Checked)
     $chkAutoEnableOnStart.Enabled = $wantStart
-    if ($null -ne $autoTaskPending.Pipeline) { return }
+    if ($null -ne $autoTaskPending.Pipeline) {
+        $autoTaskPending.Dirty = $true
+        return
+    }
+    if ($wantStart -and -not (Test-ProtectedExecutableDirectory $PSScriptRoot)) {
+        $script:SuppressUiEvents = $true
+        try { $chkAutoStart.Checked = $false; $chkAutoEnableOnStart.Enabled = $false } finally { $script:SuppressUiEvents = $false }
+        [void][Windows.Forms.MessageBox]::Show((T '安全限制：当前目录允许普通用户写入，禁止注册高权限开机自启任务。请先通过安装器安装到 Program Files 等受保护目录。' 'Security block: current folder is writable by non-admin users. Install to Program Files before enabling elevated auto-start.'), $appName, 'OK', 'Warning')
+        return
+    }
 
+    $sysPs = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $trayEntry = Join-Path $PSScriptRoot 'TrayEntry.ps1'
     $scriptTarget = if (Test-Path -LiteralPath $trayEntry -PathType Leaf) { $trayEntry } else { Join-Path $PSScriptRoot 'Clash-Kill-Switch.ps1' }
     $argStr = if ($scriptTarget -eq $trayEntry) {
@@ -743,24 +767,24 @@ $updateAutoStartTask = {
 
     $p = [PowerShell]::Create()
     [void]$p.AddScript({
-        param($tName, $ws, $aStr, $uId)
+        param($tName, $ws, $psExe, $aStr, $uId)
         if (-not $ws) {
             Unregister-ScheduledTask -TaskName $tName -Confirm:$false -ErrorAction SilentlyContinue
         } else {
-            $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $aStr
+            $act = New-ScheduledTaskAction -Execute $psExe -Argument $aStr
             $trg = New-ScheduledTaskTrigger -AtLogOn
             $pri = New-ScheduledTaskPrincipal -UserId $uId -LogonType Interactive -RunLevel Highest
             $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
             Register-ScheduledTask -TaskName $tName -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null
         }
-    }).AddArgument($autoStartTaskName).AddArgument($wantStart).AddArgument($argStr).AddArgument($userId)
+    }).AddArgument($autoStartTaskName).AddArgument($wantStart).AddArgument($sysPs).AddArgument($argStr).AddArgument($userId)
 
     $autoTaskPending.Pipeline = $p
     $autoTaskPending.WantStart = $wantStart
     $autoTaskPending.WantEnable = $wantEnable
     $autoTaskPending.Async = $p.BeginInvoke()
     $progressLabel.ForeColor = $textMuted
-    Show-ActionStage '正在后台更新开机自启设置…'
+    Show-ActionStage (T '正在后台更新开机自启设置…' 'Updating auto-start task...')
     $autoTaskTimer.Start()
 }
 $chkAutoStart.Add_CheckedChanged($updateAutoStartTask)
@@ -1021,10 +1045,10 @@ $actionTimer.Add_Tick({
         } else {
             $progressPctLabel.Text = '100%'
             $message = switch ($kind) {
-                'Enable' { '已开启保护。' }
-                'Disable' { '已关闭保护。' }
-                'Refresh' { '已应用设置并刷新节点。' }
-                'Audit' { '已更新子层巡检。' }
+                'Enable' { T '已开启保护。' 'Protection enabled.' }
+                'Disable' { T '已关闭保护。' 'Protection disabled.' }
+                'Refresh' { T '已应用设置并刷新节点。' 'Settings applied and node refreshed.' }
+                'Audit' { T '已更新子层巡检。' 'WFP sublayer audit updated.' }
                 default { ($result.Message -replace '\r?\n', '  ') }
             }
             if ($result.Warning) { $progressLabel.ForeColor = $warnAmber } else { $progressLabel.ForeColor = $textMuted }
@@ -1040,11 +1064,11 @@ $actionTimer.Add_Tick({
 })
 
 $toggleAction = {
-    if ($null -eq $state.Session) { Queue-UiAction 'Enable' '正在检查 TUN、解析节点并安装规则…' }
-    else { Queue-UiAction 'Disable' '正在撤销防护规则…' }
+    if ($null -eq $state.Session) { Queue-UiAction 'Enable' (T '正在检查 TUN、解析节点并安装规则…' 'Checking TUN, resolving node & installing WFP filters...') }
+    else { Queue-UiAction 'Disable' (T '正在撤销防护规则…' 'Removing WFP protection filters...') }
 }
 $refreshAction = {
-    if ($null -ne $state.Session) { Queue-UiAction 'Refresh' '正在解析节点并更新规则…' }
+    if ($null -ne $state.Session) { Queue-UiAction 'Refresh' (T '正在解析节点并更新规则…' 'Resolving node & refreshing WFP filters...') }
 }
 $toggleBtn.Add_Click($toggleAction)
 $toggleItem.Add_Click($toggleAction)
@@ -1053,18 +1077,18 @@ $applyItem.Add_Click($refreshAction)
 $optionsApplyBtn.Add_Click({
     Save-UiPreferences
     if ($null -ne $state.Session) {
-        Queue-UiAction 'Refresh' '正在解析节点并更新规则…'
+        Queue-UiAction 'Refresh' (T '正在解析节点并更新规则…' 'Resolving node & refreshing WFP filters...')
     } else {
         $progressLabel.ForeColor = $okGreen
-        $state.LastResult = '防护选项已保存（将在下次开启保护时生效）。'
+        $state.LastResult = T '防护选项已保存（将在下次开启保护时生效）。' 'Options saved (will apply when protection is enabled).'
         Show-ActionStage $state.LastResult
         Update-TrayState
     }
 })
-$validateBtn.Add_Click({ Queue-UiAction 'Validate' '正在校验规则…' })
-$probeBtn.Add_Click({ Queue-UiAction 'Probe' '正在检查 HTTPS 连通性…' })
-$probeItem.Add_Click({ & $showWindow; $tabs.SelectedTab = $diagnosticsPage; Queue-UiAction 'Probe' '正在检查 HTTPS 连通性…' })
-$auditBtn.Add_Click({ Queue-UiAction 'Audit' '正在读取防火墙子层…' })
+$validateBtn.Add_Click({ Queue-UiAction 'Validate' (T '正在校验规则…' 'Validating WFP filters...') })
+$probeBtn.Add_Click({ Queue-UiAction 'Probe' (T '正在检查 HTTPS 连通性…' 'Probing HTTPS connectivity...') })
+$probeItem.Add_Click({ & $showWindow; $tabs.SelectedTab = $diagnosticsPage; Queue-UiAction 'Probe' (T '正在检查 HTTPS 连通性…' 'Probing HTTPS connectivity...') })
+$auditBtn.Add_Click({ Queue-UiAction 'Audit' (T '正在读取防火墙子层…' 'Auditing WFP sublayers...') })
 $openItem.Add_Click($showWindow)
 $trayIcon.Add_DoubleClick($showWindow)
 $trayIcon.Add_MouseClick({
@@ -1092,32 +1116,37 @@ $checkUpdateAction = {
     $repoReleasesUrl = 'https://github.com/makelifeasier/mihomo-kill-switch-windows/releases'
     $apiUrl = 'https://api.github.com/repos/makelifeasier/mihomo-kill-switch-windows/releases/latest'
     $progressLabel.ForeColor = $textPrimary
-    Show-ActionStage '正在检查更新…'
+    Show-ActionStage (T '正在检查更新…' 'Checking for updates...')
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $rel = Invoke-RestMethod -Uri $apiUrl -TimeoutSec 6 -Headers @{ 'User-Agent' = "Mihomo-Kill-Switch/$appVersion" } -ErrorAction Stop
         $latestTag = ($rel.tag_name -replace '^v', '').Trim()
         $curVer = [version]$appVersion
         $latVer = $null
-        if ([version]::TryParse($latestTag, [ref]$latVer) -and $latVer -gt $curVer) {
-            $state.LastResult = "发现新版本 v$latestTag。"
+        if (-not [version]::TryParse($latestTag, [ref]$latVer)) {
+            $state.LastResult = T "无法比较版本标签（$latestTag）。" "Cannot compare release tag ($latestTag)."
+            $progressLabel.ForeColor = $warnAmber
+            Show-ActionStage $state.LastResult
+            [void][Windows.Forms.MessageBox]::Show($state.LastResult, $appName, 'OK', 'Warning')
+        } elseif ($latVer -gt $curVer) {
+            $state.LastResult = T "发现新版本 v$latestTag。" "New version v$latestTag available."
             $progressLabel.ForeColor = $accentBlue
             Show-ActionStage $state.LastResult
-            if ([Windows.Forms.MessageBox]::Show("发现新版本 v$latestTag（当前 v$appVersion）。`n是否打开 GitHub 发布页下载？", $appName, 'YesNo', 'Information') -eq 'Yes') {
+            if ([Windows.Forms.MessageBox]::Show((T "发现新版本 v$latestTag（当前 v$appVersion）。`n是否打开 GitHub 发布页下载？" "New version v$latestTag is available (current v$appVersion).`nOpen GitHub Releases to download?"), $appName, 'YesNo', 'Information') -eq 'Yes') {
                 $targetUrl = if ($rel.html_url) { $rel.html_url } else { $repoReleasesUrl }
                 Start-Process $targetUrl
             }
         } else {
-            $state.LastResult = "当前已是最新版本 v$appVersion。"
+            $state.LastResult = T "当前已是最新版本 v$appVersion。" "You are on the latest version v$appVersion."
             $progressLabel.ForeColor = $okGreen
             Show-ActionStage $state.LastResult
-            [void][Windows.Forms.MessageBox]::Show("当前已是最新版本 v$appVersion。", $appName, 'OK', 'Information')
+            [void][Windows.Forms.MessageBox]::Show((T "当前已是最新版本 v$appVersion。" "You are on the latest version v$appVersion."), $appName, 'OK', 'Information')
         }
     } catch {
-        $state.LastResult = '检查更新失败，可前往 GitHub Releases 查看。'
+        $state.LastResult = T '无法访问发布信息（仓库可能为私有或离线）。' 'Cannot reach release info (repo may be private or offline).'
         $progressLabel.ForeColor = $warnAmber
         Show-ActionStage $state.LastResult
-        if ([Windows.Forms.MessageBox]::Show("无法获取最新版本信息（$($_.Exception.Message)）。`n是否打开 GitHub 发布页查看？", $appName, 'YesNo', 'Warning') -eq 'Yes') {
+        if ([Windows.Forms.MessageBox]::Show((T "无法获取最新版本信息（$($_.Exception.Message)）。`n是否打开 GitHub 发布页查看？" "Could not fetch release info ($($_.Exception.Message)).`nOpen GitHub Releases page?"), $appName, 'YesNo', 'Warning') -eq 'Yes') {
             Start-Process $repoReleasesUrl
         }
     }
@@ -1126,16 +1155,16 @@ $checkUpdateBtn.Add_Click($checkUpdateAction)
 $updateItem.Add_Click($checkUpdateAction)
 
 $restartItem.Add_Click({
-    $wasActive = ($null -ne $state.Session)
+    if ($null -ne $state.Session) {
+        [void][Windows.Forms.MessageBox]::Show((T '请先关闭保护后再重启托盘，避免无保护空窗。' 'Please disable protection before restarting the tray.'), $appName, 'OK', 'Warning')
+        return
+    }
+    $sysPsR = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $trayEntry = Join-Path $PSScriptRoot 'TrayEntry.ps1'
     $scriptTarget = if (Test-Path -LiteralPath $trayEntry -PathType Leaf) { $trayEntry } else { Join-Path $PSScriptRoot 'Clash-Kill-Switch.ps1' }
-    $launchCmd = if ($scriptTarget -eq $trayEntry) {
-        if ($wasActive) { "Start-Sleep -Milliseconds 800; & '$scriptTarget' -AutoEnable" } else { "Start-Sleep -Milliseconds 800; & '$scriptTarget'" }
-    } else {
-        if ($wasActive) { "Start-Sleep -Milliseconds 800; & '$scriptTarget' -Tray -AutoEnable" } else { "Start-Sleep -Milliseconds 800; & '$scriptTarget' -Tray" }
-    }
+    $launchCmd = if ($scriptTarget -eq $trayEntry) { "Start-Sleep -Milliseconds 800; & '$scriptTarget'" } else { "Start-Sleep -Milliseconds 800; & '$scriptTarget' -Tray" }
     try {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', $launchCmd) -WindowStyle Hidden
+        Start-Process -FilePath $sysPsR -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-Command', $launchCmd) -WindowStyle Hidden
         $state.Exiting = $true
         $form.Close()
     } catch {
@@ -1145,7 +1174,7 @@ $restartItem.Add_Click({
 
 $exitItem.Add_Click({
     if ($state.Session -and [Windows.Forms.MessageBox]::Show(
-            '退出后将撤销本工具的断线保护。确定退出吗？', $appName, 'YesNo', 'Warning',
+            (T '退出后将撤销本工具的断线保护。确定退出吗？' 'Exiting will remove kill switch protection. Are you sure?'), $appName, 'YesNo', 'Warning',
             'Button2') -ne 'Yes') { return }
     $state.Exiting = $true
     $form.Close()
@@ -1221,7 +1250,7 @@ $tunTimer.Add_Tick({
         $state.TunChanged = $changedNow
         Update-TrayState
         if ($changedNow -and !$form.Visible) {
-            $trayIcon.ShowBalloonTip(4500, $appName, 'TUN 已断开或重建。恢复后打开面板刷新节点。', 'Warning')
+            $trayIcon.ShowBalloonTip(4500, $appName, (T 'TUN 已断开或重建。恢复后打开面板刷新节点。' 'TUN disconnected or recreated. Open panel to refresh.'), 'Warning')
         }
     }
 
@@ -1259,10 +1288,10 @@ $form.Add_Shown({
     $script:AutoEnableAttempted = $true
     if ($null -ne $state.Session -or $null -ne $pendingAction.Pipeline) { return }
     if (Test-TunReady) {
-        Queue-UiAction 'Enable' '已检测到 TUN 就绪，正在自动开启保护…'
+        Queue-UiAction 'Enable' (T '已检测到 TUN 就绪，正在自动开启保护…' 'TUN ready, auto-enabling protection...')
     } else {
         $progressLabel.ForeColor = [Drawing.Color]::DarkOrange
-        $state.LastResult = '未自动开启：TUN 尚未就绪，请先启用 Clash TUN 后手动开启保护。'
+        $state.LastResult = T '未自动开启：TUN 尚未就绪，请先启用 Clash TUN 后手动开启保护。' 'Not auto-enabled: Clash TUN not ready yet.'
         Show-ActionStage $state.LastResult
         $trayIcon.ShowBalloonTip(4500, $appName, $state.LastResult, 'Warning')
     }
