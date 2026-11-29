@@ -478,7 +478,7 @@ namespace MihomoKillSwitchSetup
                     using (RegistryKey key = Registry.LocalMachine.CreateSubKey(Program.UninstallRegPath))
                     {
                         key.SetValue("DisplayName", L10n.AppTitle);
-                        key.SetValue("DisplayVersion", "1.1.0-rc1");
+                        key.SetValue("DisplayVersion", "1.1.0-rc2");
                         key.SetValue("Publisher", "Mihomo Kill Switch");
                         key.SetValue("InstallLocation", targetDir);
                         key.SetValue("DisplayIcon", icoPath);

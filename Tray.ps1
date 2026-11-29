@@ -4,10 +4,40 @@
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+if (!('MihomoTrayDisplay' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class MihomoTrayDisplay {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+}
+'@
+}
+[void][MihomoTrayDisplay]::SetProcessDPIAware()
 [Windows.Forms.Application]::EnableVisualStyles()
-$script:IsZh = [System.Globalization.CultureInfo]::CurrentUICulture.Name.StartsWith('zh', [System.StringComparison]::OrdinalIgnoreCase)
+[Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
+
+$appearanceKey = 'HKCU:\Software\MihomoKillSwitch\Appearance'
+$languageChoices = @('system', 'zh-CN', 'en-US')
+$fontChoices = @('system', 'Microsoft YaHei UI', 'Segoe UI', 'Arial')
+$fontSizes = @(9, 10, 11)
+$appearance = @{ Language = 'system'; Font = 'system'; Size = 10 }
+try {
+    $savedAppearance = (Get-ItemPropertyValue -LiteralPath $appearanceKey -Name 'Preferences' -ErrorAction Stop) | ConvertFrom-Json
+    if ($savedAppearance.Language -in $languageChoices) { $appearance.Language = $savedAppearance.Language }
+    if ($savedAppearance.Font -in $fontChoices) { $appearance.Font = $savedAppearance.Font }
+    if ($savedAppearance.Size -in $fontSizes) { $appearance.Size = [int]$savedAppearance.Size }
+} catch { }
+$systemIsZh = [Globalization.CultureInfo]::CurrentUICulture.Name.StartsWith('zh', [StringComparison]::OrdinalIgnoreCase)
+$script:IsZh = $appearance.Language -eq 'zh-CN' -or ($appearance.Language -eq 'system' -and $systemIsZh)
 function T([string]$zh, [string]$en) { if ($script:IsZh) { return $zh } else { return $en } }
 
+function New-AppearanceFont([string]$family, [single]$size, [bool]$useChinese) {
+    if ($family -eq 'system') { $family = if ($useChinese) { 'Microsoft YaHei UI' } else { 'Segoe UI' } }
+    return [Drawing.Font]::new($family, $size)
+}
 $savedSettings = Get-KillSwitchSettings
 $state = @{
     Session               = $null
@@ -26,7 +56,7 @@ $state = @{
 }
 
 $appName = T 'Mihomo 断线保护' 'Mihomo Kill Switch'
-$appVersion = '1.0.0'
+$appVersion = '1.1.0-rc2'
 $clientLabel = if ($MihomoConfig) {
     T '通用 Mihomo 配置' 'Custom Mihomo Config'
 } elseif (Test-Path -LiteralPath (Join-Path $env:APPDATA 'mihomo-party')) {
@@ -84,9 +114,13 @@ $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
 $form.ShowInTaskbar = $false
 $form.KeyPreview = $true
-$form.Font = [Drawing.Font]::new('Microsoft YaHei UI', 9)
-$form.AutoScaleMode = 'Font'
+$uiFont = New-AppearanceFont $appearance.Font $appearance.Size $script:IsZh
+$form.Font = $uiFont
+$form.SuspendLayout()
+$form.AutoScaleDimensions = [Drawing.SizeF]::new(96, 96)
+$form.AutoScaleMode = 'Dpi'
 $form.AccessibleName = $appName
+$secondaryFontSize = [Math]::Max(9, $appearance.Size - 1)
 $detailsTip = [Windows.Forms.ToolTip]::new()
 $appIconPath = Join-Path $PSScriptRoot 'MihomoGuard.ico'
 $appIcon = if (Test-Path -LiteralPath $appIconPath -PathType Leaf) {
@@ -96,18 +130,8 @@ $form.Icon = if ($appIcon) { $appIcon } else { [Drawing.SystemIcons]::Shield }
 
 $form.Add_HandleCreated({
     try {
-        if (-not ('Win11DwmHelper' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class Win11DwmHelper {
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-}
-'@ -Language CSharp -ErrorAction SilentlyContinue
-        }
         $pref = 2 # DWMWCP_ROUND
-        [void][Win11DwmHelper]::DwmSetWindowAttribute($form.Handle, 33, [ref]$pref, 4)
+        [void][MihomoTrayDisplay]::DwmSetWindowAttribute($form.Handle, 33, [ref]$pref, 4)
     } catch { }
 })
 
@@ -172,7 +196,7 @@ $clientInfoLabel = [Windows.Forms.Label]::new()
 $clientInfoLabel.Text = "$clientLabel · TUN $TunAlias"
 $clientInfoLabel.AutoEllipsis = $true
 $clientInfoLabel.ForeColor = $textMuted
-$clientInfoLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.75)
+$clientInfoLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
 $clientInfoLabel.SetBounds(67, 42, 420, 19)
 $headerPanel.Controls.Add($clientInfoLabel)
 
@@ -180,9 +204,9 @@ $versionLabel = [Windows.Forms.Label]::new()
 $versionLabel.Text = "v$appVersion"
 $versionLabel.ForeColor = $textMuted
 $versionLabel.BackColor = [Drawing.Color]::FromArgb(240, 240, 240)
-$versionLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.25)
+$versionLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
 $versionLabel.TextAlign = 'MiddleCenter'
-$versionLabel.SetBounds(542, 24, 56, 22)
+$versionLabel.SetBounds(510, 24, 88, 22)
 $headerPanel.Controls.Add($versionLabel)
 
 $tabs = [Windows.Forms.TabControl]::new()
@@ -190,7 +214,8 @@ $tabs.SetBounds(20, 86, 580, 394)
 $homePage = [Windows.Forms.TabPage]::new((T '保护' 'Protection'))
 $optionsPage = [Windows.Forms.TabPage]::new((T '防护选项' 'Options'))
 $diagnosticsPage = [Windows.Forms.TabPage]::new((T '诊断' 'Diagnostics'))
-foreach ($page in @($homePage, $optionsPage, $diagnosticsPage)) {
+$appearancePage = [Windows.Forms.TabPage]::new((T '界面设置' 'Appearance'))
+foreach ($page in @($homePage, $optionsPage, $diagnosticsPage, $appearancePage)) {
     $page.BackColor = $winBg
     $tabs.TabPages.Add($page)
 }
@@ -209,7 +234,7 @@ $statusGroup.Controls.Add($statusAccentBar)
 $statusCaption = [Windows.Forms.Label]::new()
 $statusCaption.Text = T '当前防护状态' 'Protection Status'
 $statusCaption.ForeColor = $textMuted
-$statusCaption.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.5)
+$statusCaption.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
 $statusCaption.SetBounds(20, 14, 200, 18)
 $statusGroup.Controls.Add($statusCaption)
 
@@ -251,7 +276,7 @@ $homePage.Controls.Add($hideBtn)
 
 $optsGroup = [Windows.Forms.Panel]::new()
 $optsGroup.BackColor = $winBg
-$optsGroup.SetBounds(12, 10, 548, 348)
+$optsGroup.SetBounds(12, 10, 548, 352)
 $optionsPage.Controls.Add($optsGroup)
 
 $coreOptsCard = [Windows.Forms.Panel]::new()
@@ -281,7 +306,7 @@ $coreOptsCard.Controls.Add($chkPacketLayer)
 
 $packetHint = [Windows.Forms.Label]::new()
 $packetHint.ForeColor = $textMuted
-$packetHint.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.25)
+$packetHint.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
 $packetHint.Text = T '传输层和 IP 包层拦截需要锁定上游 IP。' 'Transport & IP packet blocking requires upstream IP pinning.'
 $packetHint.SetBounds(34, 84, 496, 38)
 $coreOptsCard.Controls.Add($packetHint)
@@ -301,7 +326,7 @@ $coreOptsCard.Controls.Add($chkAllowLan)
 $extraLabel = [Windows.Forms.Label]::new()
 $extraLabel.Text = T '额外放行 IP / CIDR（可选，用逗号或空格分隔）' 'Extra allowed IPs / CIDRs (optional, comma or space separated)'
 $extraLabel.ForeColor = $textMuted
-$extraLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.5)
+$extraLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
 $extraLabel.SetBounds(14, 179, 514, 18)
 $coreOptsCard.Controls.Add($extraLabel)
 
@@ -340,6 +365,95 @@ $optionsApplyBtn.Text = T '应用更改' 'Apply Changes'
 Set-SecondaryButtonStyle $optionsApplyBtn
 $optionsApplyBtn.SetBounds(382, 322, 162, 30)
 $optsGroup.Controls.Add($optionsApplyBtn)
+
+$appearanceCard = [Windows.Forms.Panel]::new()
+$appearanceCard.SetBounds(14, 14, 544, 296)
+Set-CardChrome $appearanceCard
+$appearancePage.Controls.Add($appearanceCard)
+
+$appearanceLabels = @(
+    (T '界面语言' 'Display language'),
+    (T '界面字体' 'Interface font'),
+    (T '字号' 'Font size')
+)
+$appearanceSelectors = @()
+for ($index = 0; $index -lt $appearanceLabels.Count; $index++) {
+    $y = 18 + 43 * $index
+    $label = [Windows.Forms.Label]::new()
+    $label.Text = $appearanceLabels[$index]
+    $label.SetBounds(18, ($y + 2), 175, 26)
+    $appearanceCard.Controls.Add($label)
+    $selector = [Windows.Forms.ComboBox]::new()
+    $selector.AccessibleName = $label.Text
+    $selector.DropDownStyle = 'DropDownList'
+    $selector.SetBounds(200, $y, 320, 28)
+    $appearanceCard.Controls.Add($selector)
+    $appearanceSelectors += $selector
+}
+$languageSelector, $fontSelector, $sizeSelector = $appearanceSelectors
+$languageSelector.Items.AddRange([object[]]@((T '跟随系统' 'System default'), '简体中文', 'English'))
+$fontSelector.Items.AddRange([object[]](@((T '自动推荐' 'Recommended')) + $fontChoices[1..($fontChoices.Count - 1)]))
+$sizeSelector.Items.AddRange([object[]]@($fontSizes | ForEach-Object { "$_ pt" }))
+$languageSelector.SelectedIndex = [array]::IndexOf($languageChoices, $appearance.Language)
+$fontSelector.SelectedIndex = [array]::IndexOf($fontChoices, $appearance.Font)
+$sizeSelector.SelectedIndex = [array]::IndexOf($fontSizes, $appearance.Size)
+
+$previewLabel = [Windows.Forms.Panel]::new()
+$previewLabel.SetBounds(18, 158, 502, 36)
+$appearanceCard.Controls.Add($previewLabel)
+$appearanceHint = [Windows.Forms.Label]::new()
+$appearanceHint.SetBounds(18, 202, 503, 39)
+$appearanceHint.Text = T '保存后，下次打开程序时应用。保存不会重启程序或关闭保护。' 'Applies the next time the app opens. Saving leaves this session and protection running.'
+$appearanceCard.Controls.Add($appearanceHint)
+$saveAppearanceBtn = [Windows.Forms.Button]::new()
+$saveAppearanceBtn.Text = T '保存界面设置' 'Save appearance'
+$saveAppearanceBtn.SetBounds(350, 248, 170, 32)
+Set-SecondaryButtonStyle $saveAppearanceBtn
+$appearanceCard.Controls.Add($saveAppearanceBtn)
+
+function Get-SelectedAppearance {
+    @{
+        Language = $languageChoices[$languageSelector.SelectedIndex]
+        Font = $fontChoices[$fontSelector.SelectedIndex]
+        Size = $fontSizes[$sizeSelector.SelectedIndex]
+    }
+}
+
+$previewState = @{ Font = $null }
+$previewLabel.Add_Paint({
+    param($sender, $eventArgs)
+    if ($previewState.Font) {
+        $flags = [Windows.Forms.TextFormatFlags]::SingleLine -bor
+                 [Windows.Forms.TextFormatFlags]::VerticalCenter -bor
+                 [Windows.Forms.TextFormatFlags]::EndEllipsis
+        [Windows.Forms.TextRenderer]::DrawText($eventArgs.Graphics, $sender.AccessibleName,
+            $previewState.Font, $sender.ClientRectangle, $textPrimary, $flags)
+    }
+})
+$updateAppearancePreview = {
+    $selected = Get-SelectedAppearance
+    $previewIsZh = $selected.Language -eq 'zh-CN' -or ($selected.Language -eq 'system' -and $systemIsZh)
+    $font = New-AppearanceFont $selected.Font $selected.Size $previewIsZh
+    if ($previewState.Font) { $previewState.Font.Dispose() }
+    $previewState.Font = $font
+    $previewLabel.AccessibleName = if ($previewIsZh) { '预览：断线保护已开启 · ABC 123' } else { 'Preview: Protection enabled · ABC 123' }
+    $previewLabel.Invalidate()
+}
+foreach ($selector in $appearanceSelectors) { $selector.Add_SelectedIndexChanged($updateAppearancePreview) }
+& $updateAppearancePreview
+$saveAppearanceBtn.Add_Click({
+    try {
+        $selected = Get-SelectedAppearance
+        [void](New-Item -Path $appearanceKey -Force)
+        Set-ItemProperty -LiteralPath $appearanceKey -Name 'Preferences' -Value ($selected | ConvertTo-Json -Compress)
+        $appearanceHint.ForeColor = $okGreen
+        $appearanceHint.Text = T '已保存，下次打开程序时应用。' 'Saved. Changes apply the next time the app opens.'
+    } catch {
+        $appearanceHint.ForeColor = $errRed
+        $appearanceHint.Text = T '未能保存界面设置，请重试。' 'Could not save appearance settings. Please try again.'
+        $detailsTip.SetToolTip($appearanceHint, $_.Exception.Message)
+    }
+})
 
 $auditGroup = [Windows.Forms.Panel]::new()
 $auditGroup.SetBounds(14, 14, 544, 126)
@@ -446,7 +560,7 @@ $form.Controls.Add($progressRing)
 $progressPctLabel = [Windows.Forms.Label]::new()
 $progressPctLabel.SetBounds(41, 496, 40, 22)
 $progressPctLabel.ForeColor = $accentBlue
-$progressPctLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.75, [Drawing.FontStyle]::Bold)
+$progressPctLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize, [Drawing.FontStyle]::Bold)
 $progressPctLabel.TextAlign = 'MiddleLeft'
 $progressPctLabel.Text = '0%'
 $progressPctLabel.Visible = $false
@@ -456,7 +570,7 @@ $script:ProgressPercent = 0.0
 $progressLabel = [Windows.Forms.Label]::new()
 $progressLabel.SetBounds(20, 496, 580, 22)
 $progressLabel.ForeColor = $textMuted
-$progressLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 8.75)
+$progressLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
 $progressLabel.TextAlign = 'MiddleLeft'
 $progressLabel.AutoEllipsis = $true
 $progressLabel.Text = T '就绪' 'Ready'
@@ -952,10 +1066,11 @@ function Set-ProgressRingActive([bool]$active) {
     $progressRing.Visible = $active
     $progressPctLabel.Visible = $active
     if ($active) {
-        $progressLabel.SetBounds(84, 496, 516, 22)
+        $progressLabel.Left = $progressPctLabel.Right + 3
     } else {
-        $progressLabel.SetBounds(20, 496, 580, 22)
+        $progressLabel.Left = $progressRing.Left
     }
+    $progressLabel.Width = $form.ClientSize.Width - $progressRing.Left - $progressLabel.Left
 }
 
 function Queue-UiAction([string]$kind, [string]$caption) {
@@ -1121,14 +1236,14 @@ $checkUpdateAction = {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $rel = Invoke-RestMethod -Uri $apiUrl -TimeoutSec 6 -Headers @{ 'User-Agent' = "Mihomo-Kill-Switch/$appVersion" } -ErrorAction Stop
         $latestTag = ($rel.tag_name -replace '^v', '').Trim()
-        $curVer = [version]$appVersion
+        $curVer = [version]($appVersion -replace '-.*$', '')
         $latVer = $null
         if (-not [version]::TryParse($latestTag, [ref]$latVer)) {
             $state.LastResult = T "无法比较版本标签（$latestTag）。" "Cannot compare release tag ($latestTag)."
             $progressLabel.ForeColor = $warnAmber
             Show-ActionStage $state.LastResult
             [void][Windows.Forms.MessageBox]::Show($state.LastResult, $appName, 'OK', 'Warning')
-        } elseif ($latVer -gt $curVer) {
+        } elseif ($latVer -gt $curVer -or ($latVer -eq $curVer -and $appVersion.Contains('-'))) {
             $state.LastResult = T "发现新版本 v$latestTag。" "New version v$latestTag available."
             $progressLabel.ForeColor = $accentBlue
             Show-ActionStage $state.LastResult
@@ -1284,6 +1399,7 @@ $tunTimer.Add_Tick({
 
 $script:AutoEnableAttempted = $false
 $form.Add_Shown({
+    $appearanceHint.Width = $previewLabel.Width
     if (!$AutoEnable -or $script:AutoEnableAttempted) { return }
     $script:AutoEnableAttempted = $true
     if ($null -ne $state.Session -or $null -ne $pendingAction.Pipeline) { return }
@@ -1300,6 +1416,7 @@ $form.Add_Shown({
 try {
     Update-TrayState
     $trayIcon.Visible = $true
+    $form.ResumeLayout($true)
     [Windows.Forms.Application]::Run($form)
 } finally {
     $autoTaskTimer.Stop()
@@ -1319,6 +1436,8 @@ try {
     $menu.Dispose()
     $detailsTip.Dispose()
     $form.Dispose()
+    if ($previewState.Font) { $previewState.Font.Dispose() }
+    $uiFont.Dispose()
     try {
         if ($watcherPending.Pipeline) {
             try { [void]$watcherPending.Pipeline.EndInvoke($watcherPending.Async) }
