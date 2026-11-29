@@ -157,28 +157,37 @@ function Resolve-EffectiveSettings {
 
 function Test-ProtectedExecutableDirectory([string]$DirPath) {
     if ([string]::IsNullOrWhiteSpace($DirPath) -or !(Test-Path -LiteralPath $DirPath -PathType Container)) { return $false }
+    $allowedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $leafWriteMask = [System.Security.AccessControl.FileSystemRights]::WriteData -bor
+                     [System.Security.AccessControl.FileSystemRights]::AppendData -bor
+                     [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+                     [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+                     [System.Security.AccessControl.FileSystemRights]::Delete -bor
+                     [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+                     [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor
+                     [System.Security.AccessControl.FileSystemRights]::ChangePermissions
+    $ancestorDangerMask = [System.Security.AccessControl.FileSystemRights]::Delete -bor
+                          [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+                          [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor
+                          [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+                          [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+                          [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes
     $cur = Get-Item -LiteralPath $DirPath -Force
+    $isLeaf = $true
     while ($null -ne $cur) {
         if (($cur.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        $mask = if ($isLeaf) { $leafWriteMask } else { $ancestorDangerMask }
+        foreach ($ace in (Get-Acl -LiteralPath $cur.FullName).Access) {
+            if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+            if (($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+            if (([int64]$ace.FileSystemRights -band [int64]$mask) -eq 0) { continue }
+            try {
+                $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                if ($allowedSids -notcontains $sid) { return $false }
+            } catch { return $false }
+        }
+        $isLeaf = $false
         $cur = $cur.Parent
-    }
-    $acl = Get-Acl -LiteralPath $DirPath
-    $allowedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-    $writeMask = [System.Security.AccessControl.FileSystemRights]::WriteData -bor
-                 [System.Security.AccessControl.FileSystemRights]::AppendData -bor
-                 [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
-                 [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
-                 [System.Security.AccessControl.FileSystemRights]::Delete -bor
-                 [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
-                 [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor
-                 [System.Security.AccessControl.FileSystemRights]::ChangePermissions
-    foreach ($ace in $acl.Access) {
-        if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
-        if (($ace.FileSystemRights -band $writeMask) -eq 0) { continue }
-        try {
-            $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-            if ($allowedSids -notcontains $sid) { return $false }
-        } catch { return $false }
     }
     return $true
 }

@@ -1,0 +1,887 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace MihomoKillSwitchSetup
+{
+    internal static class NativeDwm
+    {
+        [DllImport("dwmapi.dll")]
+        internal static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    }
+
+    internal static class L10n
+    {
+        internal static readonly bool IsZh = CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+
+        internal static string AppTitle { get { return IsZh ? "Mihomo 断线保护" : "Mihomo Kill Switch"; } }
+        internal static string SetupTitle { get { return IsZh ? "Mihomo 断线保护 安装向导" : "Mihomo Kill Switch Setup"; } }
+        internal static string Subtitle { get { return IsZh ? "Windows WFP 内核级防直连保护 · v1.0.0" : "Windows WFP Kernel-Level Leak Protection · v1.0.0"; } }
+        internal static string Desc { get { return IsZh ? "为 Clash Verge Rev / Mihomo Party / FlClash / Nyanpasu 提供断网不直连、策略组防回落及开机自启托盘。" : "Prevents direct traffic leaks on TUN drop or node fallback for Clash Verge Rev, Mihomo Party, FlClash, and Nyanpasu."; } }
+        internal static string PathLabel { get { return IsZh ? "安装位置（受保护目录）" : "Install Location (Protected Directory)"; } }
+        internal static string Browse { get { return IsZh ? "浏览..." : "Browse..."; } }
+        internal static string OptionsLabel { get { return IsZh ? "安装选项" : "Options"; } }
+        internal static string ChkDesktop { get { return IsZh ? "创建桌面快捷方式（管理员启动）" : "Create Desktop shortcut (runs as Admin)"; } }
+        internal static string ChkStartMenu { get { return IsZh ? "创建开始菜单快捷方式" : "Create Start Menu shortcut"; } }
+        internal static string ChkLaunch { get { return IsZh ? "安装完成后立即启动托盘" : "Launch tray after setup"; } }
+        internal static string BtnInstall { get { return IsZh ? "立即安装" : "Install"; } }
+        internal static string BtnCancel { get { return IsZh ? "取消" : "Cancel"; } }
+        internal static string BtnClose { get { return IsZh ? "完成" : "Finish"; } }
+        internal static string Installing { get { return IsZh ? "正在校验目录并安全部署文件..." : "Validating directory and staging files..."; } }
+        internal static string InstallOk { get { return IsZh ? "安装已完成！" : "Installation complete!"; } }
+        internal static string InstallSubOk { get { return IsZh ? "已登记到 Windows「已安装的应用」。如需保护，请打开托盘手动开启并确认状态。" : "Registered in Windows Installed Apps. If needed, open the tray, turn on protection and verify the status."; } }
+        internal static string ErrTitle { get { return IsZh ? "安装出错" : "Setup Error"; } }
+        internal static string UninstallTitle { get { return IsZh ? "卸载 Mihomo 断线保护" : "Uninstall Mihomo Kill Switch"; } }
+        internal static string UninstallAsk { get { return IsZh ? "确定要卸载 Mihomo 断线保护吗？\n仅清理本安装归属的文件、快捷方式和计划任务，保留第三方文件。" : "Uninstall Mihomo Kill Switch?\nOnly files, shortcuts, and tasks owned by this install will be removed."; } }
+        internal static string UninstallNoReceipt { get { return IsZh ? "未找到有效的安装登记收据（HKLM 卸载项或 install-manifest.txt），已拒绝卸载以防止误删文件。" : "No valid installation receipt (HKLM entry or install-manifest.txt) found. Uninstall aborted safely."; } }
+        internal static string UninstallDone { get { return IsZh ? "Mihomo 断线保护已卸载完成。" : "Mihomo Kill Switch has been uninstalled."; } }
+    }
+
+    internal sealed class ProgressRing : Control
+    {
+        private float angle = 0f;
+        public ProgressRing()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+        }
+        public void Step(float delta) { angle = (angle + delta) % 360f; Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF r = new RectangleF(2f, 2f, Width - 4f, Height - 4f);
+            using (Pen track = new Pen(Color.FromArgb(226, 226, 226), 2.2f)) e.Graphics.DrawEllipse(track, r);
+            using (Pen arc = new Pen(Color.FromArgb(0, 103, 192), 2.2f))
+            {
+                arc.StartCap = LineCap.Round;
+                arc.EndCap = LineCap.Round;
+                e.Graphics.DrawArc(arc, r, angle, 110f);
+            }
+        }
+    }
+
+    internal sealed class SetupForm : Form
+    {
+        private static readonly Color WinBg = Color.FromArgb(243, 243, 243);
+        private static readonly Color CardBg = Color.White;
+        private static readonly Color BorderCol = Color.FromArgb(226, 226, 226);
+        private static readonly Color AccentBlue = Color.FromArgb(0, 103, 192);
+        private static readonly Color AccentHover = Color.FromArgb(0, 90, 168);
+        private static readonly Color TextPrimary = Color.FromArgb(26, 26, 26);
+        private static readonly Color TextMuted = Color.FromArgb(95, 95, 95);
+        private static readonly Color OkGreen = Color.FromArgb(15, 123, 15);
+
+        private TextBox pathBox;
+        private Button browseBtn;
+        private CheckBox chkDesktop;
+        private CheckBox chkStartMenu;
+        private CheckBox chkLaunch;
+        private Button installBtn;
+        private Button cancelBtn;
+        private ProgressRing ring;
+        private Label statusLbl;
+        private bool finished = false;
+        private string installedDir = "";
+
+        public SetupForm()
+        {
+            Text = L10n.SetupTitle;
+            ClientSize = new Size(540, 412);
+            BackColor = WinBg;
+            ForeColor = TextPrimary;
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            Icon = LoadEmbeddedIcon() ?? SystemIcons.Shield;
+
+            HandleCreated += (s, e) =>
+            {
+                try { int pref = 2; NativeDwm.DwmSetWindowAttribute(Handle, 33, ref pref, 4); } catch { }
+            };
+
+            BuildUi();
+        }
+
+        private static Icon LoadEmbeddedIcon()
+        {
+            try
+            {
+                using (Stream st = Assembly.GetExecutingAssembly().GetManifestResourceStream("MihomoGuard.ico"))
+                {
+                    if (st != null) return new Icon(st);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static Bitmap CreateShieldBitmap()
+        {
+            Bitmap bmp = new Bitmap(72, 72);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                PointF[] pts = new PointF[]
+                {
+                    new PointF(36, 6), new PointF(62, 16), new PointF(60, 38),
+                    new PointF(36, 65), new PointF(12, 38), new PointF(10, 16)
+                };
+                using (GraphicsPath gp = new GraphicsPath())
+                using (SolidBrush br = new SolidBrush(AccentBlue))
+                using (Pen pen = new Pen(Color.White, 5.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                {
+                    gp.AddPolygon(pts);
+                    g.FillPath(br, gp);
+                    g.DrawLines(pen, new PointF[] { new PointF(24, 36), new PointF(33, 45), new PointF(49, 27) });
+                }
+            }
+            return bmp;
+        }
+
+        private static void PaintCardBorder(object s, PaintEventArgs e)
+        {
+            Panel p = (Panel)s;
+            using (Pen pen = new Pen(BorderCol, 1f)) e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
+        }
+
+        private void BuildUi()
+        {
+            Panel header = new Panel { BackColor = CardBg };
+            header.SetBounds(0, 0, 540, 74);
+            header.Paint += (s, e) => { using (Pen p = new Pen(BorderCol, 1f)) e.Graphics.DrawLine(p, 0, 73, 540, 73); };
+            Controls.Add(header);
+
+            PictureBox pic = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, Image = CreateShieldBitmap() };
+            pic.SetBounds(20, 19, 36, 36);
+            header.Controls.Add(pic);
+
+            Label title = new Label { Text = L10n.AppTitle, Font = new Font(Font.FontFamily, 14f, FontStyle.Bold), ForeColor = TextPrimary };
+            title.SetBounds(66, 14, 450, 26);
+            header.Controls.Add(title);
+
+            Label sub = new Label { Text = L10n.Subtitle, Font = new Font(Font.FontFamily, 8.75f), ForeColor = TextMuted };
+            sub.SetBounds(67, 42, 450, 20);
+            header.Controls.Add(sub);
+
+            Label desc = new Label { Text = L10n.Desc, ForeColor = TextMuted };
+            desc.SetBounds(22, 86, 496, 34);
+            Controls.Add(desc);
+
+            Panel pathCard = new Panel { BackColor = CardBg };
+            pathCard.SetBounds(20, 126, 500, 76);
+            pathCard.Paint += PaintCardBorder;
+            Controls.Add(pathCard);
+
+            Label pathTitle = new Label { Text = L10n.PathLabel, Font = new Font(Font.FontFamily, 9f, FontStyle.Bold) };
+            pathTitle.SetBounds(14, 10, 320, 20);
+            pathCard.Controls.Add(pathTitle);
+
+            pathBox = new TextBox
+            {
+                Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Mihomo-Kill-Switch"),
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            pathBox.SetBounds(14, 36, 378, 24);
+            pathCard.Controls.Add(pathBox);
+
+            browseBtn = new Button { Text = L10n.Browse, FlatStyle = FlatStyle.Flat, BackColor = CardBg, Cursor = Cursors.Hand };
+            browseBtn.FlatAppearance.BorderSize = 1;
+            browseBtn.FlatAppearance.BorderColor = Color.FromArgb(209, 209, 209);
+            browseBtn.SetBounds(400, 35, 86, 26);
+            browseBtn.Click += (s, e) =>
+            {
+                using (FolderBrowserDialog fbd = new FolderBrowserDialog { SelectedPath = pathBox.Text })
+                {
+                    if (fbd.ShowDialog(this) == DialogResult.OK)
+                    {
+                        string sel = fbd.SelectedPath;
+                        if (!sel.EndsWith("Mihomo-Kill-Switch", StringComparison.OrdinalIgnoreCase))
+                            sel = Path.Combine(sel, "Mihomo-Kill-Switch");
+                        pathBox.Text = sel;
+                    }
+                }
+            };
+            pathCard.Controls.Add(browseBtn);
+
+            Panel optsCard = new Panel { BackColor = CardBg };
+            optsCard.SetBounds(20, 212, 500, 114);
+            optsCard.Paint += PaintCardBorder;
+            Controls.Add(optsCard);
+
+            Label optsTitle = new Label { Text = L10n.OptionsLabel, Font = new Font(Font.FontFamily, 9f, FontStyle.Bold) };
+            optsTitle.SetBounds(14, 10, 200, 20);
+            optsCard.Controls.Add(optsTitle);
+
+            chkDesktop = new CheckBox { Text = L10n.ChkDesktop, Checked = true };
+            chkDesktop.SetBounds(14, 34, 470, 22);
+            optsCard.Controls.Add(chkDesktop);
+
+            chkStartMenu = new CheckBox { Text = L10n.ChkStartMenu, Checked = true };
+            chkStartMenu.SetBounds(14, 58, 470, 22);
+            optsCard.Controls.Add(chkStartMenu);
+
+            chkLaunch = new CheckBox { Text = L10n.ChkLaunch, Checked = true };
+            chkLaunch.SetBounds(14, 82, 470, 22);
+            optsCard.Controls.Add(chkLaunch);
+
+            Panel footerDiv = new Panel { BackColor = BorderCol };
+            footerDiv.SetBounds(0, 342, 540, 1);
+            Controls.Add(footerDiv);
+
+            ring = new ProgressRing { Visible = false };
+            ring.SetBounds(20, 366, 16, 16);
+            Controls.Add(ring);
+
+            statusLbl = new Label { Text = "", ForeColor = TextMuted, AutoEllipsis = true };
+            statusLbl.SetBounds(20, 365, 290, 20);
+            Controls.Add(statusLbl);
+
+            installBtn = new Button
+            {
+                Text = L10n.BtnInstall,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = AccentBlue,
+                ForeColor = Color.White,
+                Font = new Font(Font.FontFamily, 9f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            installBtn.FlatAppearance.BorderSize = 0;
+            installBtn.FlatAppearance.MouseOverBackColor = AccentHover;
+            installBtn.SetBounds(326, 358, 96, 34);
+            installBtn.Click += OnInstallClick;
+            Controls.Add(installBtn);
+
+            cancelBtn = new Button
+            {
+                Text = L10n.BtnCancel,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = CardBg,
+                ForeColor = TextPrimary,
+                Cursor = Cursors.Hand
+            };
+            cancelBtn.FlatAppearance.BorderSize = 1;
+            cancelBtn.FlatAppearance.BorderColor = Color.FromArgb(209, 209, 209);
+            cancelBtn.SetBounds(430, 358, 90, 34);
+            cancelBtn.Click += (s, e) => Close();
+            Controls.Add(cancelBtn);
+        }
+
+        private async void OnInstallClick(object sender, EventArgs e)
+        {
+            if (finished)
+            {
+                if (chkLaunch.Checked) LaunchTray(installedDir);
+                Close();
+                return;
+            }
+
+            string targetDir = pathBox.Text.Trim();
+            if (string.IsNullOrEmpty(targetDir)) return;
+
+            try
+            {
+                Program.CheckProtectionOffBeforeInstall();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, L10n.SetupTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            bool makeDesktop = chkDesktop.Checked;
+            bool makeStartMenu = chkStartMenu.Checked;
+
+            installBtn.Enabled = false;
+            cancelBtn.Enabled = false;
+            browseBtn.Enabled = false;
+            pathBox.Enabled = false;
+            chkDesktop.Enabled = false;
+            chkStartMenu.Enabled = false;
+            ring.Visible = true;
+            statusLbl.SetBounds(42, 365, 276, 20);
+            statusLbl.ForeColor = TextPrimary;
+            statusLbl.Text = L10n.Installing;
+
+            Timer spin = new Timer { Interval = 25 };
+            spin.Tick += (ts, te) => ring.Step(12f);
+            spin.Start();
+
+            try
+            {
+                await Task.Run(() => PerformInstall(targetDir, makeDesktop, makeStartMenu));
+                installedDir = targetDir;
+                finished = true;
+                spin.Stop();
+                ring.Visible = false;
+                statusLbl.SetBounds(20, 365, 296, 20);
+                statusLbl.ForeColor = OkGreen;
+                statusLbl.Text = L10n.InstallOk;
+                installBtn.Text = L10n.BtnClose;
+                installBtn.Enabled = true;
+                cancelBtn.Visible = false;
+                installBtn.SetBounds(420, 358, 100, 34);
+                MessageBox.Show(this, L10n.InstallOk + "\n" + L10n.InstallSubOk, L10n.SetupTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                spin.Stop();
+                ring.Visible = false;
+                statusLbl.SetBounds(20, 365, 296, 20);
+                statusLbl.ForeColor = Color.FromArgb(196, 43, 28);
+                statusLbl.Text = ex.Message;
+                installBtn.Enabled = true;
+                cancelBtn.Enabled = true;
+                browseBtn.Enabled = true;
+                pathBox.Enabled = true;
+                chkDesktop.Enabled = true;
+                chkStartMenu.Enabled = true;
+                MessageBox.Show(this, ex.Message, L10n.ErrTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                spin.Dispose();
+            }
+        }
+
+        internal static string ValidateProtectedTarget(string rawTarget)
+        {
+            string full = Path.GetFullPath(rawTarget).TrimEnd('\\');
+            string root = Path.GetPathRoot(full).TrimEnd('\\');
+            if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Refusing to install to a drive root.");
+
+            string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\');
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86).TrimEnd('\\');
+            bool underPf = full.StartsWith(pf64 + "\\", StringComparison.OrdinalIgnoreCase) ||
+                           (!string.IsNullOrEmpty(pf86) && full.StartsWith(pf86 + "\\", StringComparison.OrdinalIgnoreCase));
+            if (!underPf)
+                throw new InvalidOperationException("Install path must be inside Program Files to protect elevated scripts from non-admin modification.");
+
+            DirectoryInfo cur = new DirectoryInfo(full);
+            while (cur != null)
+            {
+                if (cur.Exists && (cur.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException("Refusing reparse point in install path: " + cur.FullName);
+                cur = cur.Parent;
+            }
+            return full;
+        }
+
+        internal static void ApplyProtectedAcl(string dirPath)
+        {
+            DirectorySecurity sec = new DirectorySecurity();
+            sec.SetAccessRuleProtection(true, false);
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), FileSystemRights.ReadAndExecute, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            Directory.SetAccessControl(dirPath, sec);
+        }
+
+        private static void PerformInstall(string rawTargetDir, bool desktopShortcut, bool startMenuShortcut)
+        {
+            string targetDir = ValidateProtectedTarget(rawTargetDir);
+            string tag = Guid.NewGuid().ToString("N").Substring(0, 8);
+            string stagingDir = targetDir + ".staging-" + tag;
+            string backupDir = targetDir + ".backup-" + tag;
+            Directory.CreateDirectory(stagingDir);
+            List<string> installedFiles = new List<string>();
+            List<string> backedUpFiles = new List<string>();
+            bool hadExistingDir = Directory.Exists(targetDir);
+            bool keepBackup = false;
+
+            try
+            {
+                using (Stream zipStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
+                {
+                    if (zipStream == null) throw new InvalidOperationException("Missing embedded payload.");
+                    using (ZipArchive archive = new ZipArchive(zipStream, ZipArchiveMode.Read))
+                    {
+                        foreach (ZipArchiveEntry entry in archive.Entries)
+                        {
+                            if (string.IsNullOrEmpty(entry.Name)) continue;
+                            string dest = Path.GetFullPath(Path.Combine(stagingDir, entry.Name));
+                            if (!dest.StartsWith(stagingDir + "\\", StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("Invalid archive entry path.");
+                            entry.ExtractToFile(dest, true);
+                            installedFiles.Add(entry.Name);
+                        }
+                    }
+                }
+                if (installedFiles.Count == 0) throw new InvalidOperationException("Embedded payload was empty.");
+
+                if (hadExistingDir)
+                {
+                    Directory.CreateDirectory(backupDir);
+                    foreach (string fp in Directory.GetFiles(targetDir))
+                    {
+                        string nm = Path.GetFileName(fp);
+                        File.Copy(fp, Path.Combine(backupDir, nm), true);
+                        backedUpFiles.Add(nm);
+                    }
+                }
+
+                // Recheck after staging and immediately before any change to the existing tray.
+                Program.CheckProtectionOffBeforeInstall();
+
+                try
+                {
+                    Program.StopRunningTrayForInstallDir(targetDir);
+                    Directory.CreateDirectory(targetDir);
+                    ApplyProtectedAcl(targetDir);
+
+                    foreach (string name in installedFiles)
+                    {
+                        File.Copy(Path.Combine(stagingDir, name), Path.Combine(targetDir, name), true);
+                    }
+
+                    string selfPath = Assembly.GetExecutingAssembly().Location;
+                    string uninstallExe = Path.Combine(targetDir, "Uninstall.exe");
+                    File.Copy(selfPath, uninstallExe, true);
+                    installedFiles.Add("Uninstall.exe");
+                    installedFiles.Add("install-manifest.txt");
+
+                    string manifestPath = Path.Combine(targetDir, "install-manifest.txt");
+                    File.WriteAllLines(manifestPath, installedFiles.ToArray());
+
+                    string trayEntry = Path.Combine(targetDir, "TrayEntry.ps1");
+                    string icoPath = Path.Combine(targetDir, "MihomoGuard.ico");
+                    string psArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + trayEntry + "\"";
+
+                    if (desktopShortcut)
+                    {
+                        string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), L10n.AppTitle + ".lnk");
+                        CreateShortcut(lnk, Program.SystemPsExe, psArgs, targetDir, icoPath, true);
+                    }
+
+                    if (startMenuShortcut)
+                    {
+                        string smDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Mihomo Kill Switch");
+                        Directory.CreateDirectory(smDir);
+                        CreateShortcut(Path.Combine(smDir, L10n.AppTitle + ".lnk"), Program.SystemPsExe, psArgs, targetDir, icoPath, true);
+                        CreateShortcut(Path.Combine(smDir, L10n.UninstallTitle + ".lnk"), uninstallExe, "--uninstall", targetDir, icoPath, true);
+                    }
+
+                    using (RegistryKey key = Registry.LocalMachine.CreateSubKey(Program.UninstallRegPath))
+                    {
+                        key.SetValue("DisplayName", L10n.AppTitle);
+                        key.SetValue("DisplayVersion", "1.1.0-rc1");
+                        key.SetValue("Publisher", "Mihomo Kill Switch");
+                        key.SetValue("InstallLocation", targetDir);
+                        key.SetValue("DisplayIcon", icoPath);
+                        key.SetValue("UninstallString", "\"" + uninstallExe + "\" --uninstall");
+                        key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                        key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                    }
+                }
+                catch (Exception installEx)
+                {
+                    bool rollbackFilesOk = true;
+                    if (hadExistingDir && backedUpFiles.Count > 0)
+                    {
+                        foreach (string nm in backedUpFiles)
+                        {
+                            try { File.Copy(Path.Combine(backupDir, nm), Path.Combine(targetDir, nm), true); }
+                            catch { rollbackFilesOk = false; }
+                        }
+                    }
+                    if (!rollbackFilesOk)
+                    {
+                        keepBackup = true;
+                        throw new InvalidOperationException(installEx.Message + " (Rollback incomplete; backup preserved at: " + backupDir + ")", installEx);
+                    }
+                    throw;
+                }
+            }
+            finally
+            {
+                try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true); } catch { }
+                if (!keepBackup)
+                {
+                    try { if (Directory.Exists(backupDir)) Directory.Delete(backupDir, true); } catch { }
+                }
+            }
+        }
+
+        private static void CreateShortcut(string lnkPath, string target, string args, string workDir, string iconPath, bool runAsAdmin)
+        {
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(shellType);
+            try
+            {
+                object sc = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                Type scType = sc.GetType();
+                scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { target });
+                scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { args });
+                scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
+                if (File.Exists(iconPath))
+                    scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { iconPath });
+                scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                Marshal.FinalReleaseComObject(sc);
+            }
+            finally
+            {
+                Marshal.FinalReleaseComObject(shell);
+            }
+
+            if (runAsAdmin && File.Exists(lnkPath))
+            {
+                byte[] bytes = File.ReadAllBytes(lnkPath);
+                if (bytes.Length > 21)
+                {
+                    bytes[21] = (byte)(bytes[21] | 0x20);
+                    File.WriteAllBytes(lnkPath, bytes);
+                }
+            }
+        }
+
+        private static Process LaunchTray(string targetDir)
+        {
+            string trayEntry = Path.Combine(targetDir, "TrayEntry.ps1");
+            if (!File.Exists(trayEntry)) return null;
+            return Process.Start(new ProcessStartInfo
+            {
+                FileName = Program.SystemPsExe,
+                Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + trayEntry + "\"",
+                WorkingDirectory = targetDir,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                UseShellExecute = false
+            });
+        }
+    }
+
+    internal static class Program
+    {
+        internal const string UninstallRegPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MihomoKillSwitch";
+        internal static string SystemPsExe { get { return Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"); } }
+        internal static string SchtasksExe { get { return Path.Combine(Environment.SystemDirectory, "schtasks.exe"); } }
+
+        [DllImport("fwpuclnt.dll")] private static extern uint FwpmEngineOpen0(string s, uint auth, IntPtr id, IntPtr sess, out IntPtr engine);
+        [DllImport("fwpuclnt.dll")] private static extern uint FwpmEngineClose0(IntPtr engine);
+        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerGetByKey0(IntPtr engine, ref Guid key, out IntPtr sublayer);
+        [DllImport("fwpuclnt.dll")] private static extern void FwpmFreeMemory0(ref IntPtr mem);
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            if (args.Length > 0 && string.Equals(args[0], "--uninstall", StringComparison.OrdinalIgnoreCase))
+            {
+                RunUninstallEntry();
+                return;
+            }
+            if (args.Length > 1 && string.Equals(args[0], "--uninstall-worker", StringComparison.OrdinalIgnoreCase))
+            {
+                RunUninstallWorker(args[1]);
+                return;
+            }
+            Application.Run(new SetupForm());
+        }
+
+        internal static void CheckProtectionOffBeforeInstall()
+        {
+            CheckProtectionOffBeforeInstall(ReadWfpSublayerActive);
+        }
+
+        internal static void CheckProtectionOffBeforeInstall(Func<bool> readProtectionActive)
+        {
+            if (readProtectionActive())
+            {
+                throw new InvalidOperationException(L10n.IsZh
+                    ? "断线保护当前已开启，安装已暂停，当前托盘会继续运行。请先关闭需要防直连的应用，再在托盘中手动关闭保护，然后重试。升级完成后，请手动开启保护并确认状态，再恢复使用。也可以取消并保留当前版本。"
+                    : "Kill switch protection is active. Setup has paused and left the tray running. Close apps that must not connect directly, then turn off protection in the tray and retry. After upgrading, turn protection back on and verify it before reopening those apps. Cancel to keep the current version.");
+            }
+        }
+
+        private static bool ReadWfpSublayerActive()
+        {
+            IntPtr eng = IntPtr.Zero;
+            uint openResult = FwpmEngineOpen0(null, 10, IntPtr.Zero, IntPtr.Zero, out eng);
+            if (openResult != 0)
+            {
+                throw ProtectionStatusUnavailable(openResult);
+            }
+            try
+            {
+                Guid slotA = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdca");
+                Guid slotB = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdcb");
+                foreach (Guid g in new[] { slotA, slotB })
+                {
+                    Guid k = g;
+                    IntPtr sub = IntPtr.Zero;
+                    uint result = FwpmSubLayerGetByKey0(eng, ref k, out sub);
+                    if (result == 0 && sub != IntPtr.Zero)
+                    {
+                        FwpmFreeMemory0(ref sub);
+                        return true;
+                    }
+                    if (result != 0x80320007)
+                        throw ProtectionStatusUnavailable(result);
+                }
+                return false;
+            }
+            finally { FwpmEngineClose0(eng); }
+        }
+
+        private static InvalidOperationException ProtectionStatusUnavailable(uint errorCode)
+        {
+            string message = L10n.IsZh
+                ? "无法确认断线保护状态，安装已暂停。请检查托盘状态后重试。"
+                : "Setup could not verify the kill switch state and has paused. Check the tray and retry.";
+            return new InvalidOperationException(message + " (WFP 0x" + errorCode.ToString("X8") + ")");
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
+
+        internal static void StopRunningTrayForInstallDir(string installDir)
+        {
+            string escapedDir = installDir.TrimEnd('\\').Replace("'", "''");
+            string script = "$ErrorActionPreference='Stop'; $pat = [regex]::Escape('" + escapedDir + "') + '\\\\(?:TrayEntry|Clash-Kill-Switch)\\.ps1'; " +
+                "$procs = @(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -match $pat }); " +
+                "foreach ($pr in $procs) { Stop-Process -Id $pr.ProcessId -Force -ErrorAction Stop }; " +
+                "Start-Sleep -Milliseconds 300; " +
+                "$rem = @(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -match $pat }); " +
+                "if ($rem.Count -gt 0) { throw 'Failed to stop running tray process for target directory.' }";
+            string enc = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+            using (Process p = Process.Start(new ProcessStartInfo
+            {
+                FileName = SystemPsExe,
+                Arguments = "-NoProfile -NonInteractive -EncodedCommand " + enc,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                CreateNoWindow = true,
+                UseShellExecute = false
+            }))
+            {
+                if (p == null || !p.WaitForExit(10000) || p.ExitCode != 0)
+                    throw new InvalidOperationException("Could not cleanly stop the running tray process for " + installDir);
+            }
+        }
+
+        private static bool ShortcutPointsInside(string lnkPath, string installDir)
+        {
+            if (!File.Exists(lnkPath)) return false;
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                object shell = Activator.CreateInstance(shellType);
+                try
+                {
+                    object sc = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                    Type scType = sc.GetType();
+                    string tgt = (scType.InvokeMember("TargetPath", BindingFlags.GetProperty, null, sc, null) as string) ?? "";
+                    string arg = (scType.InvokeMember("Arguments", BindingFlags.GetProperty, null, sc, null) as string) ?? "";
+                    Marshal.FinalReleaseComObject(sc);
+                    return tgt.IndexOf(installDir, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                           arg.IndexOf(installDir, StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+                finally { Marshal.FinalReleaseComObject(shell); }
+            }
+            catch { return false; }
+        }
+
+        private static void RunUninstallEntry()
+        {
+            string installDir = null;
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(UninstallRegPath))
+            {
+                if (key != null) installDir = key.GetValue("InstallLocation") as string;
+            }
+            if (string.IsNullOrEmpty(installDir) || !Directory.Exists(installDir) || !File.Exists(Path.Combine(installDir, "install-manifest.txt")))
+            {
+                MessageBox.Show(L10n.UninstallNoReceipt, L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            SetupForm.ValidateProtectedTarget(installDir);
+            if (MessageBox.Show(L10n.UninstallAsk, L10n.UninstallTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+
+            string workerDir = SetupForm.ValidateProtectedTarget(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "MihomoKillSwitch-Uninstall-" + Guid.NewGuid().ToString("N").Substring(0, 8)));
+            if (Directory.Exists(workerDir))
+                throw new InvalidOperationException("Unexpected existing uninstall worker directory.");
+            Directory.CreateDirectory(workerDir);
+            SetupForm.ApplyProtectedAcl(workerDir);
+            string workerExe = Path.Combine(workerDir, "mks-uninst.exe");
+            File.Copy(Assembly.GetExecutingAssembly().Location, workerExe, true);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = workerExe,
+                Arguments = "--uninstall-worker \"" + installDir + "\"",
+                UseShellExecute = false
+            });
+        }
+
+        private static void RunUninstallWorker(string argInstallDir)
+        {
+            System.Threading.Thread.Sleep(500);
+            string hklmDir = null;
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(UninstallRegPath))
+            {
+                if (key != null) hklmDir = key.GetValue("InstallLocation") as string;
+            }
+            if (string.IsNullOrEmpty(hklmDir) || string.IsNullOrEmpty(argInstallDir) ||
+                !string.Equals(Path.GetFullPath(argInstallDir).TrimEnd('\\'), Path.GetFullPath(hklmDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(L10n.UninstallNoReceipt, L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            string installDir = SetupForm.ValidateProtectedTarget(hklmDir);
+            string manifestPath = Path.Combine(installDir, "install-manifest.txt");
+            if (!Directory.Exists(installDir) || !File.Exists(manifestPath))
+            {
+                MessageBox.Show(L10n.UninstallNoReceipt, L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            List<string> failures = new List<string>();
+            StopRunningTrayForInstallDir(installDir);
+
+            // Only remove ClashKillSwitch-AutoStart if its XML points to this installDir
+            try
+            {
+                ProcessStartInfo qInfo = new ProcessStartInfo
+                {
+                    FileName = SchtasksExe,
+                    Arguments = "/Query /TN \"ClashKillSwitch-AutoStart\" /XML",
+                    RedirectStandardOutput = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                };
+                using (Process qp = Process.Start(qInfo))
+                {
+                    string xml = qp.StandardOutput.ReadToEnd();
+                    qp.WaitForExit(4000);
+                    if (qp.ExitCode == 0 && xml.IndexOf(installDir, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        using (Process dp = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = SchtasksExe,
+                            Arguments = "/Delete /TN \"ClashKillSwitch-AutoStart\" /F",
+                            WindowStyle = ProcessWindowStyle.Hidden,
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        }))
+                        {
+                            if (!dp.WaitForExit(4000) || dp.ExitCode != 0)
+                                failures.Add("ScheduledTask: ClashKillSwitch-AutoStart");
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            foreach (string lnk in new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "Mihomo 断线保护.lnk"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "Mihomo Kill Switch.lnk")
+            })
+            {
+                if (ShortcutPointsInside(lnk, installDir))
+                {
+                    try { File.Delete(lnk); } catch { failures.Add(lnk); }
+                }
+            }
+
+            string smDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Mihomo Kill Switch");
+            if (Directory.Exists(smDir))
+            {
+                foreach (string lnk in Directory.GetFiles(smDir, "*.lnk"))
+                {
+                    if (ShortcutPointsInside(lnk, installDir))
+                    {
+                        try { File.Delete(lnk); } catch { failures.Add(lnk); }
+                    }
+                }
+                try { if (Directory.GetFileSystemEntries(smDir).Length == 0) Directory.Delete(smDir, false); } catch { }
+            }
+
+            string[] ownedFiles = File.ReadAllLines(manifestPath);
+            foreach (string rel in ownedFiles)
+            {
+                if (string.IsNullOrWhiteSpace(rel)) continue;
+                string name = Path.GetFileName(rel.Trim());
+                if (string.Equals(name, "install-manifest.txt", StringComparison.OrdinalIgnoreCase)) continue;
+                string fp = Path.Combine(installDir, name);
+                if (File.Exists(fp))
+                {
+                    try { File.Delete(fp); } catch { failures.Add(fp); }
+                }
+            }
+
+            if (failures.Count > 0)
+            {
+                MessageBox.Show("Uninstall incomplete (receipt and manifest preserved for retry):\n" + string.Join("\n", failures.ToArray()), L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try { File.Delete(manifestPath); } catch { failures.Add(manifestPath); }
+            if (failures.Count > 0)
+            {
+                MessageBox.Show("Uninstall incomplete (receipt and manifest preserved for retry):\n" + string.Join("\n", failures.ToArray()), L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try
+            {
+                Registry.LocalMachine.DeleteSubKeyTree(UninstallRegPath, true);
+            }
+            catch (Exception regEx)
+            {
+                string restoreErr = "";
+                try { File.WriteAllLines(manifestPath, ownedFiles); }
+                catch (Exception wEx) { restoreErr = "\nAlso failed to restore manifest: " + wEx.Message; }
+                MessageBox.Show("Failed to remove uninstall registry key: " + regEx.Message + restoreErr, L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try { if (Directory.GetFileSystemEntries(installDir).Length == 0) Directory.Delete(installDir, false); } catch { }
+            List<string> rebootPending = new List<string>();
+            List<string> rebootFailed = new List<string>();
+            try
+            {
+                string selfExe = Assembly.GetExecutingAssembly().Location;
+                string selfDir = Path.GetDirectoryName(selfExe);
+                if (MoveFileEx(selfExe, null, 4))
+                    rebootPending.Add(selfExe);
+                else
+                    rebootFailed.Add(selfExe + " (Win32 error " + Marshal.GetLastWin32Error() + ")");
+
+                if (!string.IsNullOrEmpty(selfDir) && Path.GetFileName(selfDir).StartsWith("MihomoKillSwitch-Uninstall-", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (MoveFileEx(selfDir, null, 4))
+                        rebootPending.Add(selfDir);
+                    else
+                        rebootFailed.Add(selfDir + " (Win32 error " + Marshal.GetLastWin32Error() + ")");
+                }
+            }
+            catch (Exception ex)
+            {
+                rebootFailed.Add(ex.Message);
+            }
+
+            string msg = L10n.UninstallDone;
+            if (rebootPending.Count > 0)
+                msg += "\n\nScheduled for cleanup on reboot:\n" + string.Join("\n", rebootPending.ToArray());
+            if (rebootFailed.Count > 0)
+                msg += "\n\nFailed to schedule reboot cleanup (remove manually):\n" + string.Join("\n", rebootFailed.ToArray());
+            MessageBox.Show(msg, L10n.UninstallTitle, MessageBoxButtons.OK, rebootFailed.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        }
+    }
+}

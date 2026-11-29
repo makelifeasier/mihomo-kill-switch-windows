@@ -1,26 +1,65 @@
-# Windows Mihomo / Clash Kill Switch · 源码预览
+# Windows Mihomo / Clash Kill Switch（便携候选版 v1.1.0-rc1）
 
-这是一个使用 Windows Filtering Platform（WFP）限制直接出站连接的 Windows 托盘工具。本仓库公开 PowerShell 和 C# 源码，供审阅规则、客户端选择和托盘生命周期。当前没有便携 ZIP 或 Setup 发布。GitHub 的 **Download ZIP** 提供当前源码快照。
+这是一个使用 Windows Filtering Platform（WFP）动态规则防止代理上游断开或 TUN 消失后，本机流量经物理网卡直连泄露的 Windows 托盘工具。
 
-## 阅读入口
+> **重要提示**：本工具仅面向已经在 Windows 上使用 Mihomo / Clash TUN 的用户。保护规则绑定在持有动态 WFP 会话的进程上，用户主动退出托盘进程后，Windows 会自动释放动态规则。
 
-| 文件 | 内容 |
+---
+
+## 一、适用环境与已知限制
+
+- **优先支持环境**：`Windows 11 x64` + `Windows PowerShell 5.1` + `Clash Verge Rev`（已启用 TUN，默认适配器名 `Meta`）。
+- **其他客户端**：Mihomo Party、FlClash、Clash Nyanpasu 等支持代码在脚本中保留了兼容逻辑，但**未在本轮便携候选版中逐一完成实机闭环验收**；如使用便携版客户端或非默认路径，可通过本机新建 `client.local.json`（或命令行参数 `-MihomoConfig` / `-ClashExe`）显式指定，本压缩包默认不包含该文件。
+- **公网 IPv6**：当前仍标记为 **`NOT_COVERED`**（缺少目标接口公网 IPv6 可达基线的实机断流验证）。
+- **公开发行前待办**：仓库目前尚未包含 `LICENSE` 文件，正式公开发行前需先确认并补充开源许可证。
+
+---
+
+## 二、安全首次启动（必读）
+
+出于管理员提权信任边界考虑，**切勿直接在「下载」「桌面」「文档」等普通用户可写目录中提权运行本工具**（入口脚本会主动拒绝从普通用户可写路径加载同目录代码）。
+
+1. **解压并放入受保护目录**  
+   先将压缩包解压，再以管理员权限将整个文件夹复制到普通用户不可写的受保护路径，例如：
+   `C:\Program Files\Mihomo-Kill-Switch`
+2. **确认 Clash Verge Rev 已启动并开启 TUN**  
+   确保 `Clash Verge Rev` 正在运行且 TUN（`Meta`）已启用。
+3. **以管理员身份启动托盘**  
+   右键「开始」菜单 → 打开**「终端（管理员）」**或**「Windows PowerShell（管理员）」**，执行：
+   ```powershell
+   C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Mihomo-Kill-Switch\TrayEntry.ps1"
+   ```
+   入口脚本会在加载主程序前校验：解释器路径（必须为系统受保护的 Windows PowerShell 5.1）、管理员权限、当前目录与祖先目录链（无重解析点且无非管理员写入/删除权限），以及同目录依赖文件（含存在时的 `settings.json` 与 `client.local.json`）是否存在且无重解析点与非管理员写入权限（注：此处校验路径与 ACL 权限，不逐个校验文件内容哈希）。
+
+---
+
+## 三、开启保护、核对实际状态与退出恢复
+
+1. **首次启动默认状态**：托盘启动后默认不会强行接管网络，界面清晰显示当前为**保护关闭**状态。
+2. **手动开启保护**：在托盘界面中点击开启保护；开启后如遇异常或切换失败，界面会明确提示当前处于开启还是关闭状态。
+   - 保护开启期间，托盘会禁用「重启托盘」操作，防止意外中断 WFP 会话导致短暂撤防。
+   - 开机自启为可选项，同样受运行目录安全权限校验约束。
+3. **从系统侧确认实际 WFP 规则状态**：  
+   在管理员 PowerShell 中运行以下命令，可直接查询动态 WFP 子层是否真实生效：
+   ```powershell
+   C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Mihomo-Kill-Switch\Clash-Kill-Switch.ps1" -Status
+   ```
+   - 返回 `ACTIVE`：表示本工具的动态 WFP 子层当前存在（最终防直连效果仍应通过实际断流测试验证）。
+   - 返回 `OFF`：当前未存在该 WFP 子层。
+4. **退出与恢复**：  
+   在托盘中先关闭保护，再退出托盘程序（也可直接退出托盘让 Windows 自动释放动态 WFP 会话），随后网络恢复为未加锁状态。
+
+---
+
+## 四、包内文件清单（白名单）
+
+| 文件 | 作用 |
 | --- | --- |
-| [Clash-Kill-Switch.ps1](Clash-Kill-Switch.ps1) | 读取 Mihomo 控制器状态，选择 TUN 和上游，构造保护选项。 |
-| [KillSwitch.cs](KillSwitch.cs) | 创建并管理动态 WFP 会话和过滤规则。 |
-| [Tray.ps1](Tray.ps1) | 托盘状态、规则刷新、登录任务与重启处理。 |
-| [TrayEntry.ps1](TrayEntry.ps1) | 托盘入口与启动错误处理。 |
+| `TrayEntry.ps1` | 托盘安全入口（校验 PowerShell 5.1 路径、管理员权限、目录/依赖 ACL 与重解析点） |
+| `Clash-Kill-Switch.ps1` | 主控脚本（检测 Mihomo 控制器与 TUN、解析上游、构造保护参数） |
+| `KillSwitch.cs` | WFP 动态会话与过滤规则实现 |
+| `Tray.ps1` | 托盘 UI、状态提示、规则刷新与可选自启管理 |
+| `MihomoGuard.ico` | 托盘图标 |
+| `README.md` | 本使用说明 |
 
-保护依赖持有动态 WFP 会话的进程。进程退出时，Windows 会释放该会话的规则。此版在保护开启时禁用托盘重启。最高权限登录任务会加载磁盘脚本，维护这类任务时，入口及其依赖的写入权限都是信任边界。当前目录检查不能证明整条加载路径均受保护。
-
-## 验证范围
-
-| 对象 | 已有证据 |
-| --- | --- |
-| 本次预览 | 主脚本 SHA-256 前缀为 `D05AC44B`，托盘为 `B3E00D3E`。合入后有 PowerShell 语法检查记录，尚无这组源码的整机断流复测。 |
-| 抓包判定 | 独立验收脚本 `13401038` 做过内存回归。只有以太网记录、目标 WLAN 无有效记录时，结果为 `INCONCLUSIVE`。这些用例检验抓包判定逻辑。 |
-| 旧版有线 IPv4 / DNS | 在一台 Windows 机器上用旧验收脚本 `1CADF0C8` 做过断流和掉 TUN 测试。该记录只适用于当时受测组合。 |
-| 公网 IPv6 | **`NOT_COVERED`**。当时的 WLAN 实测未取得可达的公网 IPv6 基线。 |
-| Setup | 安装、升级失败回滚和卸载闭环仍未实测。 |
-
-历史提交中的启动快捷脚本属于旧版本。当前没有供托盘“检查更新”功能下载的预览安装包。
+> 注：本压缩包按白名单打包，已排除本机 `settings.json`、`client.local.json`、任何订阅/YAML/密钥、抓包与验收日志、`Native-Claude-Guard` 以及旧版安装器与旧 VBS/CMD 快捷脚本。首次运行如需自定义开关，程序会在受保护目录内使用强默认配置。
