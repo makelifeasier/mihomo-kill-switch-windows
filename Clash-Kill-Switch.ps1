@@ -653,25 +653,28 @@ function Get-UpstreamResolution([string[]]$ExtraIps, [bool]$ExcludeIpv6, [string
     return $result
 }
 
-function Test-MihomoControllerDrift([bool]$PinUpstreamIps, [string]$ExpectedIpFingerprint, [string[]]$ExtraIps, [bool]$ExcludeIpv6, [string]$RequiredTun) {
+function Test-MihomoControllerDrift([bool]$PinUpstreamIps, [string]$ExpectedIpFingerprint, [string[]]$ExtraIps, [bool]$ExcludeIpv6, [string]$RequiredTun, [bool]$UseChinese = $true) {
+    function DriftText([string]$chinese, [string]$english) {
+        if ($UseChinese) { $chinese } else { $english }
+    }
     if ($PinUpstreamIps) {
         $res = Get-UpstreamResolution $ExtraIps $ExcludeIpv6 $RequiredTun
         if (!$res.Success) {
             $reason = if ($res.DirectDetected -or $res.Mode -eq 'direct') {
-                'Clash 已切换至 DIRECT/直连模式，当前仍由 WFP 锁定阻断直连。请切回 GLOBAL 固定代理节点。'
+                (DriftText 'Clash 已切换至 DIRECT/直连模式，当前仍由 WFP 锁定阻断直连。请切回 GLOBAL 固定代理节点。' 'Clash is in DIRECT mode. WFP still blocks direct connections. Switch back to a fixed GLOBAL node.')
             } elseif ($res.Mode -and $res.Mode -ne 'global') {
-                "Clash 模式已变为 $($res.Mode)（非 GLOBAL），与锁定规则冲突。请切回 GLOBAL 或调整选项后应用。"
+                (DriftText "Clash 模式已变为 $($res.Mode)（非 GLOBAL），与锁定规则冲突。请切回 GLOBAL 或调整选项后应用。" "Clash switched to $($res.Mode), which conflicts with upstream pinning. Switch back to GLOBAL or apply updated settings.")
             } elseif ($res.Error -match 'Fallback|URLTest|LoadBalance|Relay|Smart|Selector') {
-                'Clash 上游策略链包含自动/复合组（Fallback/URLTest/LoadBalance/Relay/Smart）或非单一固定节点，请切回纯固定 Selector 链。'
+                (DriftText 'Clash 上游策略链包含自动/复合组（Fallback/URLTest/LoadBalance/Relay/Smart）或非单一固定节点，请切回纯固定 Selector 链。' 'The upstream chain uses an automatic or composite group, or has no single fixed node. Use a fixed Selector chain.')
             } else {
-                'Clash 控制器或上游节点解析异常（核心可能重启或配置变更），请检查后点「应用 / 刷新节点」。'
+                (DriftText 'Clash 控制器或上游节点解析异常（核心可能重启或配置变更），请检查后点「应用 / 刷新节点」。' 'Could not resolve the Clash controller or upstream. Check the core, then click Apply or Refresh Node.')
             }
             return [pscustomobject]@{ Drifted = $true; Reason = $reason }
         }
         if ($ExpectedIpFingerprint -and $res.IpFingerprint -ne $ExpectedIpFingerprint) {
             return [pscustomobject]@{
                 Drifted = $true
-                Reason  = '当前固定节点出口 IP 已变化（可能已切换节点或域名解析变更），请点「应用 / 刷新节点」更新放行规则。'
+                Reason  = (DriftText '当前固定节点出口 IP 已变化（可能已切换节点或域名解析变更），请点「应用 / 刷新节点」更新放行规则。' 'The fixed upstream IP changed. Click Apply or Refresh Node to update the allow rules.')
             }
         }
         return [pscustomobject]@{ Drifted = $false; Reason = '' }
@@ -680,21 +683,21 @@ function Test-MihomoControllerDrift([bool]$PinUpstreamIps, [string]$ExpectedIpFi
     try {
         $client = Get-MihomoClientContext
         if (!$client.Pipe -and !$client.Http) {
-            return [pscustomobject]@{ Drifted = $true; Reason = '未检测到本地 Clash 控制器（核心可能已退出或重启）。' }
+            return [pscustomobject]@{ Drifted = $true; Reason = (DriftText '未检测到本地 Clash 控制器（核心可能已退出或重启）。' 'Local Clash controller not found. The core may have stopped or restarted.') }
         }
         $cfgRaw = Invoke-LocalMihomoGet $client '/configs'
         if ([string]::IsNullOrWhiteSpace($cfgRaw)) {
-            return [pscustomobject]@{ Drifted = $true; Reason = 'Clash 控制器未返回当前配置状态。' }
+            return [pscustomobject]@{ Drifted = $true; Reason = (DriftText 'Clash 控制器未返回当前配置状态。' 'The Clash controller returned no configuration status.') }
         }
         $cfgJson = $cfgRaw | ConvertFrom-Json
         if ($RequiredTun) { Assert-MihomoTun $cfgJson $RequiredTun }
         $mode = if ($null -ne $cfgJson.mode) { "$($cfgJson.mode)".Trim().ToLowerInvariant() } else { '' }
         if ($mode -eq 'direct') {
-            return [pscustomobject]@{ Drifted = $true; Reason = 'Clash 已切换至 DIRECT 直连模式，直连流量可能不受代理节点约束。' }
+            return [pscustomobject]@{ Drifted = $true; Reason = (DriftText 'Clash 已切换至 DIRECT 直连模式，直连流量可能不受代理节点约束。' 'Clash switched to DIRECT mode. Direct traffic may bypass the proxy node.') }
         }
         return [pscustomobject]@{ Drifted = $false; Reason = '' }
     } catch {
-        return [pscustomobject]@{ Drifted = $true; Reason = '无法读取本地 Clash 控制器状态，请检查代理核心是否运行。' }
+        return [pscustomobject]@{ Drifted = $true; Reason = (DriftText '无法读取本地 Clash 控制器状态，请检查代理核心是否运行。' 'Could not read the local Clash controller. Check that the proxy core is running.') }
     }
 }
 
@@ -826,7 +829,7 @@ function New-KillSwitchOptionsFromSettings([hashtable]$Settings, [uint32]$TunIfI
     }
 }
 
-function Get-SublayerAuditSummary {
+function Get-SublayerAuditSummary([switch]$Chinese) {
     try {
         $items = @([ClashKillSwitch]::AuditHighWeightSublayers([ClashKillSwitch]::SwitchSublayerWeight))
         $conflicts = @($items | Where-Object { !$_.IsKnownGuard -and $_.HardPermitCount -gt 0 })
@@ -837,15 +840,19 @@ function Get-SublayerAuditSummary {
             ConflictCount  = $conflicts.Count
             KnownGuardSeen = ($knownGuards.Count -gt 0)
             Summary        = if ($conflicts.Count -eq 0) {
-                if ($knownGuards.Count -gt 0) { 'Clean (Claude Guard 0xF100 above; 0 conflicting hard permits)' }
+                if ($Chinese) {
+                    if ($knownGuards.Count -gt 0) { '通过（存在更高优先级的已知防护，无冲突的强制放行规则）' }
+                    else { '通过（无更高优先级的强制放行规则）' }
+                } elseif ($knownGuards.Count -gt 0) { 'Clean (Claude Guard 0xF100 above; 0 conflicting hard permits)' }
                 else { 'Clean (0 higher hard permits)' }
             } else {
                 $names = ($conflicts | ForEach-Object { "$($_.Name)(0x$($_.Weight.ToString('X4')))" }) -join ', '
-                "Warning: $($conflicts.Count) higher hard-permit sublayer(s): $names"
+                if ($Chinese) { "警告：发现 $($conflicts.Count) 个优先级更高且含强制放行规则的子层：$names" }
+                else { "Warning: $($conflicts.Count) higher hard-permit sublayer(s): $names" }
             }
         }
     } catch {
-        [pscustomobject]@{ Ok = $false; HighCount = 0; ConflictCount = 0; KnownGuardSeen = $false; Summary = "Audit failed: $($_.Exception.Message)" }
+        [pscustomobject]@{ Ok = $false; HighCount = 0; ConflictCount = 0; KnownGuardSeen = $false; Summary = if ($Chinese) { "巡检失败：$($_.Exception.Message)" } else { "Audit failed: $($_.Exception.Message)" } }
     }
 }
 
@@ -871,7 +878,7 @@ function Start-Protection([bool]$Validation, [hashtable]$Settings = $null, [int]
     }
 }
 
-function Invoke-ProtectionProbe([hashtable]$Settings = $null) {
+function Invoke-ProtectionProbe([hashtable]$Settings = $null, [switch]$Chinese) {
     $lock = Enter-NamedMutex 'Global\ClashManualKillSwitch' 'The kill switch is already running.'
     try {
         $trace = 'https://www.cloudflare.com/cdn-cgi/trace'
@@ -880,13 +887,17 @@ function Invoke-ProtectionProbe([hashtable]$Settings = $null) {
             return $LASTEXITCODE
         }
         $baseline = Test-TunHttps
-        if ($baseline -ne 0) { throw "Baseline failed ($baseline). Protection was not activated." }
+        if ($baseline -ne 0) {
+            if ($Chinese) { throw "基线连接测试失败（退出码 $baseline），保护未开启。" }
+            throw "Baseline failed ($baseline). Protection was not activated."
+        }
         $started = Start-Protection $false $Settings -1
         try {
             $enabled = Test-TunHttps
         } finally { $started.Session.Dispose() }
         $restored = Test-TunHttps
-        "Baseline=$baseline Enabled=$enabled Restored=$restored | $($started.UpstreamSummary)"
+        if ($Chinese) { "退出码：基线 $baseline，开启保护 $enabled，恢复后 $restored" }
+        else { "Baseline=$baseline Enabled=$enabled Restored=$restored | $($started.UpstreamSummary)" }
     } finally {
         Exit-NamedMutex $lock
     }

@@ -21,22 +21,53 @@ public static class MihomoTrayDisplay {
 
 $appearanceKey = 'HKCU:\Software\MihomoKillSwitch\Appearance'
 $languageChoices = @('system', 'zh-CN', 'en-US')
-$fontChoices = @('system', 'Microsoft YaHei UI', 'Segoe UI', 'Arial')
+$installedFonts = [Drawing.Text.InstalledFontCollection]::new()
+try {
+    $fontNames = foreach ($fontFamily in $installedFonts.Families) {
+        try { $fontFamily.Name } finally { $fontFamily.Dispose() }
+    }
+    $fontChoices = @('system') + @($fontNames | Where-Object { $_ -and $_ -ne 'system' } | Sort-Object -Unique)
+} finally {
+    $installedFonts.Dispose()
+}
 $fontSizes = @(9, 10, 11)
 $appearance = @{ Language = 'system'; Font = 'system'; Size = 10 }
 try {
     $savedAppearance = (Get-ItemPropertyValue -LiteralPath $appearanceKey -Name 'Preferences' -ErrorAction Stop) | ConvertFrom-Json
     if ($savedAppearance.Language -in $languageChoices) { $appearance.Language = $savedAppearance.Language }
-    if ($savedAppearance.Font -in $fontChoices) { $appearance.Font = $savedAppearance.Font }
+    $installedName = $fontChoices | Where-Object { $_ -eq $savedAppearance.Font } | Select-Object -First 1
+    if ($installedName) { $appearance.Font = $installedName }
     if ($savedAppearance.Size -in $fontSizes) { $appearance.Size = [int]$savedAppearance.Size }
 } catch { }
 $systemIsZh = [Globalization.CultureInfo]::CurrentUICulture.Name.StartsWith('zh', [StringComparison]::OrdinalIgnoreCase)
 $script:IsZh = $appearance.Language -eq 'zh-CN' -or ($appearance.Language -eq 'system' -and $systemIsZh)
 function T([string]$zh, [string]$en) { if ($script:IsZh) { return $zh } else { return $en } }
 
-function New-AppearanceFont([string]$family, [single]$size, [bool]$useChinese) {
+function Format-TrayUpstream([string]$summary) {
+    if ($script:IsZh) {
+        if ($summary -match '^Locked (\d+) host\(s\) -> (\d+) IPv4 / (\d+) IPv6 \(IPs not logged\)$') {
+            return "已锁定 $($Matches[1]) 个主机 → $($Matches[2]) 个 IPv4 / $($Matches[3]) 个 IPv6（不记录 IP）"
+        }
+        if ($summary -eq 'Unpinned (all proxy core destinations allowed)') {
+            return '未锁定（允许代理核心访问任意目标）'
+        }
+    }
+    return $summary
+}
+
+function New-AppearanceFont([string]$family, [single]$size, [bool]$useChinese, [Drawing.FontStyle]$style = 'Regular') {
     if ($family -eq 'system') { $family = if ($useChinese) { 'Microsoft YaHei UI' } else { 'Segoe UI' } }
-    return [Drawing.Font]::new($family, $size)
+    try {
+        $typeface = [Drawing.FontFamily]::new($family)
+        try {
+            foreach ($candidate in @($style, [Drawing.FontStyle]::Regular, [Drawing.FontStyle]::Bold, [Drawing.FontStyle]::Italic, 'Bold, Italic')) {
+                if ($typeface.IsStyleAvailable([Drawing.FontStyle]$candidate)) {
+                    return [Drawing.Font]::new($family, $size, [Drawing.FontStyle]$candidate)
+                }
+            }
+        } finally { $typeface.Dispose() }
+    } catch [System.ArgumentException] { }
+    return [Drawing.Font]::new([Drawing.SystemFonts]::MessageBoxFont.FontFamily.Name, $size)
 }
 $savedSettings = Get-KillSwitchSettings
 $state = @{
@@ -52,11 +83,11 @@ $state = @{
     SessionGeneration     = 0
     LastResult            = (T '尚无操作记录' 'No actions yet')
     UpstreamSummary       = (T '点击开启或校验时解析当前固定节点' 'Resolved when protection is enabled or validated')
-    AuditSummary          = (Get-SublayerAuditSummary).Summary
+    AuditSummary          = (Get-SublayerAuditSummary -Chinese:$script:IsZh).Summary
 }
 
 $appName = T 'Mihomo 断线保护' 'Mihomo Kill Switch'
-$appVersion = '1.1.0-rc4'
+$appVersion = '1.1.0-rc7'
 $clientLabel = if ($MihomoConfig) {
     T '通用 Mihomo 配置' 'Custom Mihomo Config'
 } elseif (Test-Path -LiteralPath (Join-Path $env:APPDATA 'mihomo-party')) {
@@ -187,7 +218,7 @@ $headerPanel.Controls.Add($headerIconBox)
 $titleLabel = [Windows.Forms.Label]::new()
 $titleLabel.Text = $appName
 $titleLabel.ForeColor = $textPrimary
-$titleLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 14.5, [Drawing.FontStyle]::Bold)
+$titleLabel.Font = (New-AppearanceFont $appearance.Font 14.5 $script:IsZh 'Bold')
 $titleLabel.SetBounds(66, 13, 390, 27)
 $headerPanel.Controls.Add($titleLabel)
 
@@ -195,7 +226,7 @@ $clientInfoLabel = [Windows.Forms.Label]::new()
 $clientInfoLabel.Text = "$clientLabel · TUN $TunAlias"
 $clientInfoLabel.AutoEllipsis = $true
 $clientInfoLabel.ForeColor = $textMuted
-$clientInfoLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
+$clientInfoLabel.Font = (New-AppearanceFont $appearance.Font $secondaryFontSize $script:IsZh)
 $clientInfoLabel.SetBounds(67, 42, 420, 19)
 $headerPanel.Controls.Add($clientInfoLabel)
 
@@ -203,7 +234,7 @@ $versionLabel = [Windows.Forms.Label]::new()
 $versionLabel.Text = "v$appVersion"
 $versionLabel.ForeColor = $textMuted
 $versionLabel.BackColor = [Drawing.Color]::FromArgb(240, 240, 240)
-$versionLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
+$versionLabel.Font = (New-AppearanceFont $appearance.Font $secondaryFontSize $script:IsZh)
 $versionLabel.TextAlign = 'MiddleCenter'
 $versionLabel.SetBounds(510, 24, 88, 22)
 $headerPanel.Controls.Add($versionLabel)
@@ -221,55 +252,55 @@ foreach ($page in @($homePage, $optionsPage, $diagnosticsPage, $appearancePage))
 $form.Controls.Add($tabs)
 
 $statusGroup = [Windows.Forms.Panel]::new()
-$statusGroup.SetBounds(14, 14, 544, 178)
+$statusGroup.SetBounds(14, 14, 544, 218)
 Set-CardChrome $statusGroup
 $homePage.Controls.Add($statusGroup)
 
 $statusAccentBar = [Windows.Forms.Panel]::new()
-$statusAccentBar.SetBounds(0, 0, 5, 178)
+$statusAccentBar.SetBounds(0, 0, 5, 218)
 $statusAccentBar.BackColor = $idleSlate
 $statusGroup.Controls.Add($statusAccentBar)
 
 $statusCaption = [Windows.Forms.Label]::new()
 $statusCaption.Text = T '当前防护状态' 'Protection Status'
 $statusCaption.ForeColor = $textMuted
-$statusCaption.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
-$statusCaption.SetBounds(20, 14, 200, 18)
+$statusCaption.Font = (New-AppearanceFont $appearance.Font $secondaryFontSize $script:IsZh)
+$statusCaption.SetBounds(20, 13, 200, 22)
 $statusGroup.Controls.Add($statusCaption)
 
 $statusLabel = [Windows.Forms.Label]::new()
-$statusLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, 13.5, [Drawing.FontStyle]::Bold)
+$statusLabel.Font = (New-AppearanceFont $appearance.Font 13.5 $script:IsZh 'Bold')
 $statusLabel.SetBounds(18, 35, 510, 28)
 $statusGroup.Controls.Add($statusLabel)
 
 $statusHint = [Windows.Forms.Label]::new()
 $statusHint.ForeColor = $textMuted
-$statusHint.SetBounds(20, 68, 508, 44)
+$statusHint.SetBounds(20, 68, 508, 64)
 $statusGroup.Controls.Add($statusHint)
 
 $statusDivider = [Windows.Forms.Panel]::new()
 $statusDivider.BackColor = $cardBorder
-$statusDivider.SetBounds(20, 120, 506, 1)
+$statusDivider.SetBounds(20, 138, 506, 1)
 $statusGroup.Controls.Add($statusDivider)
 
 $upstreamLabel = [Windows.Forms.Label]::new()
 $upstreamLabel.ForeColor = $textPrimary
-$upstreamLabel.SetBounds(20, 130, 508, 36)
+$upstreamLabel.SetBounds(20, 148, 508, 58)
 $statusGroup.Controls.Add($upstreamLabel)
 
 $toggleBtn = [Windows.Forms.Button]::new()
-$toggleBtn.Font = [Drawing.Font]::new($form.Font, [Drawing.FontStyle]::Bold)
+$toggleBtn.Font = (New-AppearanceFont $appearance.Font $appearance.Size $script:IsZh 'Bold')
 $toggleBtn.Cursor = [Windows.Forms.Cursors]::Hand
-$toggleBtn.SetBounds(14, 210, 170, 40)
+$toggleBtn.SetBounds(14, 250, 170, 40)
 $homePage.Controls.Add($toggleBtn)
 $applyBtn = [Windows.Forms.Button]::new()
 Set-SecondaryButtonStyle $applyBtn
-$applyBtn.SetBounds(201, 210, 170, 40)
+$applyBtn.SetBounds(201, 250, 170, 40)
 $homePage.Controls.Add($applyBtn)
 $hideBtn = [Windows.Forms.Button]::new()
 $hideBtn.Text = T '收起到托盘' 'Hide to Tray'
 Set-SecondaryButtonStyle $hideBtn
-$hideBtn.SetBounds(388, 210, 170, 40)
+$hideBtn.SetBounds(388, 250, 170, 40)
 $hideBtn.Add_Click({ $form.Hide() })
 $homePage.Controls.Add($hideBtn)
 
@@ -285,7 +316,7 @@ $optsGroup.Controls.Add($coreOptsCard)
 
 $coreOptsTitle = [Windows.Forms.Label]::new()
 $coreOptsTitle.Text = T '核心防护规则' 'Core Protection Rules'
-$coreOptsTitle.Font = [Drawing.Font]::new($form.Font.FontFamily, 9, [Drawing.FontStyle]::Bold)
+$coreOptsTitle.Font = (New-AppearanceFont $appearance.Font 9 $script:IsZh 'Bold')
 $coreOptsTitle.ForeColor = $textPrimary
 $coreOptsTitle.SetBounds(14, 10, 200, 20)
 $coreOptsCard.Controls.Add($coreOptsTitle)
@@ -305,7 +336,7 @@ $coreOptsCard.Controls.Add($chkPacketLayer)
 
 $packetHint = [Windows.Forms.Label]::new()
 $packetHint.ForeColor = $textMuted
-$packetHint.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
+$packetHint.Font = (New-AppearanceFont $appearance.Font $secondaryFontSize $script:IsZh)
 $packetHint.Text = T '传输层和 IP 包层拦截需要锁定上游 IP。' 'Transport & IP packet blocking requires upstream IP pinning.'
 $packetHint.SetBounds(34, 84, 496, 38)
 $coreOptsCard.Controls.Add($packetHint)
@@ -325,15 +356,15 @@ $coreOptsCard.Controls.Add($chkAllowLan)
 $extraLabel = [Windows.Forms.Label]::new()
 $extraLabel.Text = T '额外放行 IP / CIDR（可选，用逗号或空格分隔）' 'Extra allowed IPs / CIDRs (optional, comma or space separated)'
 $extraLabel.ForeColor = $textMuted
-$extraLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
-$extraLabel.SetBounds(14, 179, 514, 18)
+$extraLabel.Font = (New-AppearanceFont $appearance.Font $secondaryFontSize $script:IsZh)
+$extraLabel.SetBounds(14, 178, 514, 21)
 $coreOptsCard.Controls.Add($extraLabel)
 
 $extraBox = [Windows.Forms.TextBox]::new()
 $extraBox.Text = ($savedSettings.ExtraAllowedIps -join ', ')
 $extraBox.BorderStyle = 'FixedSingle'
 $extraBox.SetBounds(14, 199, 514, 24)
-$extraBox.AccessibleName = '额外放行 IP 或 CIDR'
+$extraBox.AccessibleName = T '额外放行 IP 或 CIDR' 'Extra allowed IPs or CIDRs'
 $coreOptsCard.Controls.Add($extraBox)
 
 $autoStartTaskName = 'ClashKillSwitch-AutoStart'
@@ -391,7 +422,9 @@ for ($index = 0; $index -lt $appearanceLabels.Count; $index++) {
 }
 $languageSelector, $fontSelector, $sizeSelector = $appearanceSelectors
 $languageSelector.Items.AddRange([object[]]@((T '跟随系统' 'System default'), '简体中文', 'English'))
-$fontSelector.Items.AddRange([object[]](@((T '自动推荐' 'Recommended')) + $fontChoices[1..($fontChoices.Count - 1)]))
+$fontSelector.Items.AddRange([object[]](@((T '自动推荐' 'Recommended')) + @($fontChoices | Select-Object -Skip 1)))
+$fontSelector.AutoCompleteSource = 'ListItems'
+$fontSelector.AutoCompleteMode = 'SuggestAppend'
 $sizeSelector.Items.AddRange([object[]]@($fontSizes | ForEach-Object { "$_ pt" }))
 $languageSelector.SelectedIndex = [array]::IndexOf($languageChoices, $appearance.Language)
 $fontSelector.SelectedIndex = [array]::IndexOf($fontChoices, $appearance.Font)
@@ -461,7 +494,7 @@ $diagnosticsPage.Controls.Add($auditGroup)
 
 $auditTitle = [Windows.Forms.Label]::new()
 $auditTitle.Text = T '防火墙子层与规则检查' 'WFP Sublayer & Filter Audit'
-$auditTitle.Font = [Drawing.Font]::new($form.Font.FontFamily, 9, [Drawing.FontStyle]::Bold)
+$auditTitle.Font = (New-AppearanceFont $appearance.Font 9 $script:IsZh 'Bold')
 $auditTitle.ForeColor = $textPrimary
 $auditTitle.SetBounds(16, 12, 260, 20)
 $auditGroup.Controls.Add($auditTitle)
@@ -559,7 +592,7 @@ $form.Controls.Add($progressRing)
 $progressPctLabel = [Windows.Forms.Label]::new()
 $progressPctLabel.SetBounds(41, 496, 40, 22)
 $progressPctLabel.ForeColor = $accentBlue
-$progressPctLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize, [Drawing.FontStyle]::Bold)
+$progressPctLabel.Font = (New-AppearanceFont $appearance.Font $secondaryFontSize $script:IsZh 'Bold')
 $progressPctLabel.TextAlign = 'MiddleLeft'
 $progressPctLabel.Text = '0%'
 $progressPctLabel.Visible = $false
@@ -569,7 +602,7 @@ $script:ProgressPercent = 0.0
 $progressLabel = [Windows.Forms.Label]::new()
 $progressLabel.SetBounds(20, 496, 580, 22)
 $progressLabel.ForeColor = $textMuted
-$progressLabel.Font = [Drawing.Font]::new($form.Font.FontFamily, $secondaryFontSize)
+$progressLabel.Font = (New-AppearanceFont $appearance.Font $secondaryFontSize $script:IsZh)
 $progressLabel.TextAlign = 'MiddleLeft'
 $progressLabel.AutoEllipsis = $true
 $progressLabel.Text = T '就绪' 'Ready'
@@ -581,13 +614,14 @@ function Show-ActionStage([string]$message) {
     $progressLabel.Refresh()
     if ($progressRing.Visible) { $progressRing.Refresh() }
 }
-$detailsTip.SetToolTip($hideBtn, '收起后，已开启的保护继续运行。')
-$detailsTip.SetToolTip($validateBtn, '让 Windows 校验规则并回滚验证事务。')
-$detailsTip.SetToolTip($probeBtn, '请求 Cloudflare 测试页，检查当前连接。')
-$detailsTip.SetToolTip($copyBtn, '复制状态摘要和最近一次操作结果到剪贴板。')
+$detailsTip.SetToolTip($hideBtn, (T '收起后，已开启的保护继续运行。' 'Protection continues when you hide the window.'))
+$detailsTip.SetToolTip($validateBtn, (T '让 Windows 校验规则并回滚验证事务。' 'Ask Windows to validate the rules and roll back the test transaction.'))
+$detailsTip.SetToolTip($probeBtn, (T '请求 Cloudflare 测试页，检查当前连接。' 'Request a Cloudflare test page to check the current connection.'))
+$detailsTip.SetToolTip($copyBtn, (T '复制状态摘要和最近一次操作结果到剪贴板。' 'Copy the status summary and last result to the clipboard.'))
 
 # --- Tray icon & context menu ---
 $menu = [Windows.Forms.ContextMenuStrip]::new()
+$menu.ShowItemToolTips = $true
 $openItem = $menu.Items.Add((T '打开控制面板' 'Open Control Panel'))
 $toggleItem = $menu.Items.Add((T '开启保护' 'Enable Protection'))
 $applyItem = $menu.Items.Add((T '应用 / 刷新节点' 'Apply / Refresh'))
@@ -595,6 +629,7 @@ $probeItem = $menu.Items.Add((T '探活测试' 'Probe Connection'))
 [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
 $updateItem = $menu.Items.Add((T '检查更新' 'Check for Updates'))
 $restartItem = $menu.Items.Add((T '重启托盘' 'Restart Tray'))
+$restartItem.AutoToolTip = $false
 $exitItem = $menu.Items.Add((T '退出' 'Exit'))
 
 $trayIcon = [Windows.Forms.NotifyIcon]::new()
@@ -680,6 +715,13 @@ function Update-TrayState {
     $checkUpdateBtn.Enabled = !$busy
     $updateItem.Enabled = !$busy
     $restartItem.Enabled = !$busy -and !$hasProtection
+    $restartItem.ToolTipText = if ($busy) {
+        T '当前操作完成后即可重启。' 'Restart is available once the current operation finishes.'
+    } elseif ($hasProtection) {
+        T '请先关闭保护。重启会释放当前防护规则。' 'Turn off protection before restarting. Restarting releases the active protection rules.'
+    } else {
+        ''
+    }
     $exitItem.Enabled = !$busy
     $optsGroup.Enabled = !$busy
     if ($hasProtection -or $busy) {
@@ -781,7 +823,7 @@ function Save-UiPreferences {
         Save-KillSwitchSettings (Get-UiSelectedSettings)
     } catch {
         $progressLabel.ForeColor = [Drawing.Color]::Firebrick
-        Show-ActionStage "设置未保存：$($_.Exception.Message)"
+        Show-ActionStage (T "设置未保存：$($_.Exception.Message)" "Settings could not be saved: $($_.Exception.Message)")
     }
 }
 
@@ -798,10 +840,10 @@ $onOptionChanged = {
         Update-TrayState
         if ($pinChanged -and !$chkPinUpstream.Checked) {
             $progressLabel.ForeColor = [Drawing.Color]::Firebrick
-            Show-ActionStage '高风险警告：已关闭上游 IP 锁定，包层拦截将停用，无法阻止 DIRECT 回退或既有直连！'
+            Show-ActionStage (T '高风险警告：已关闭上游 IP 锁定，包层拦截将停用，无法阻止 DIRECT 回退或既有直连！' 'High risk: disabling upstream pinning turns off packet blocking. DIRECT fallback and existing direct connections may pass.')
         } elseif ($pinChanged -and $chkPinUpstream.Checked -and $null -eq $pendingAction.Pipeline) {
             $progressLabel.ForeColor = [Drawing.SystemColors]::ControlText
-            Show-ActionStage '已恢复上游 IP 锁定选项。'
+            Show-ActionStage (T '已恢复上游 IP 锁定选项。' 'Upstream IP pinning reselected.')
         }
     } finally {
         $script:SuppressUiEvents = $false
@@ -956,11 +998,15 @@ function New-CoreHelperRunspace([bool]$IncludeWorkerState) {
         $initialState.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new(
             'TrayWorkerState', $workerState, 'Current protection session and mutex'))
     }
-    foreach ($name in @('TunAlias', 'ClashExe', 'CageExe', 'MihomoConfig', 'ExplicitClashExe', 'ExplicitCageExe', 'SettingsPath')) {
+    foreach ($name in @('TunAlias', 'ClashExe', 'CageExe', 'MihomoConfig', 'ExplicitClashExe', 'ExplicitCageExe', 'SettingsPath', 'IsZh')) {
         $initialState.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new(
             $name, (Get-Variable -Name $name -ValueOnly), 'Protection configuration'))
     }
 
+    foreach ($name in @('T', 'Format-TrayUpstream')) {
+        $initialState.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new(
+            $name, (Get-Item "Function:$name").Definition))
+    }
     $runspace = [RunspaceFactory]::CreateRunspace($initialState)
     try {
         $runspace.ThreadOptions = 'ReuseThread'
@@ -1033,21 +1079,23 @@ $runWorkerAction = {
             Save-KillSwitchSettings $settings
             $res = Start-Protection $true $settings -1
             $res.Session.Dispose()
-            $result.Message = "校验通过：Windows 已接受规则并回滚事务。`n上游：$($res.UpstreamSummary)"
+            $result.Message = T "校验通过。上游：$(Format-TrayUpstream $res.UpstreamSummary)" "Validation passed. Upstream: $($res.UpstreamSummary)"
         }
         'Probe' {
             if ($null -eq $TrayWorkerState.Session) {
-                $result.Message = Invoke-ProtectionProbe $settings
+                $result.Message = Invoke-ProtectionProbe $settings -Chinese:$script:IsZh
             } else {
                 & curl.exe -q -4 --noproxy '*' --connect-timeout 2 --max-time 3 --silent --fail 'https://www.cloudflare.com/cdn-cgi/trace' | Out-Null
                 $result.Warning = $LASTEXITCODE -ne 0
-                $result.Message = if ($result.Warning) { "TUN HTTPS 探活失败（Exit=$LASTEXITCODE）。" } else { 'TUN HTTPS 探活正常。' }
+                $result.Message = if ($result.Warning) {
+                    T "TUN HTTPS 探活失败（退出码 $LASTEXITCODE）。" "TUN HTTPS probe failed (exit code $LASTEXITCODE)."
+                } else { T 'TUN HTTPS 探活正常。' 'TUN HTTPS probe passed.' }
             }
         }
     }
     if ($kind -ne 'Disable') {
-        try { $result.Audit = (Get-SublayerAuditSummary).Summary }
-        catch { $result.Audit = "巡检暂不可用：$($_.Exception.Message)" }
+        try { $result.Audit = (Get-SublayerAuditSummary -Chinese:$script:IsZh).Summary }
+        catch { $result.Audit = T "巡检暂不可用：$($_.Exception.Message)" "Audit unavailable: $($_.Exception.Message)" }
     }
     $result
 }
@@ -1083,7 +1131,7 @@ function Queue-UiAction([string]$kind, [string]$caption) {
     } catch {
         $pipeline.Dispose()
         Close-IdleTrayWorker
-        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Clash Kill Switch', 'OK', 'Error')
+        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, $appName, 'OK', 'Error')
         return
     }
     $ringDismissTimer.Stop()
@@ -1123,7 +1171,7 @@ $actionTimer.Add_Tick({
             $state.ActiveSettings = $pendingAction.Settings
             $state.TunIfIndex = $result.Started.TunIfIndex
             $state.TunChanged = $false
-            $state.UpstreamSummary = $result.Started.UpstreamSummary
+            $state.UpstreamSummary = Format-TrayUpstream $result.Started.UpstreamSummary
             $state.UpstreamFingerprint = [string]$result.Started.UpstreamFingerprint
             $state.ControllerDrift = $false
             $state.ControllerDriftReason = ''
@@ -1154,7 +1202,7 @@ $actionTimer.Add_Tick({
         if ($failure) {
             Set-ProgressRingActive $false
             $progressLabel.ForeColor = $errRed
-            $state.LastResult = "操作失败：$failure"
+            $state.LastResult = T "操作失败：$failure" "Operation failed: $failure"
             Show-ActionStage $state.LastResult
         } else {
             $progressPctLabel.Text = '100%'
@@ -1173,7 +1221,7 @@ $actionTimer.Add_Tick({
         Update-TrayState
     }
     if ($failure) {
-        [void][Windows.Forms.MessageBox]::Show($failure, 'Clash Kill Switch', 'OK', 'Error')
+        [void][Windows.Forms.MessageBox]::Show($failure, $appName, 'OK', 'Error')
     }
 })
 
@@ -1221,7 +1269,7 @@ $copyBtn.Add_Click({
         $report = @("$appName v$appVersion", $clientLabel, $statusLabel.Text, $statusHint.Text, $upstreamLabel.Text, $auditLabel.Text, $state.LastResult)
         [Windows.Forms.Clipboard]::SetText(($report -join [Environment]::NewLine))
         $progressLabel.ForeColor = [Drawing.SystemColors]::ControlText
-        Show-ActionStage '诊断摘要已复制。'
+        Show-ActionStage (T '诊断摘要已复制。' 'Diagnostics copied.')
     } catch {
         [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, $appName, 'OK', 'Warning')
     }
@@ -1282,7 +1330,7 @@ $restartItem.Add_Click({
         $state.Exiting = $true
         $form.Close()
     } catch {
-        [void][Windows.Forms.MessageBox]::Show("重启托盘失败：$($_.Exception.Message)", $appName, 'OK', 'Error')
+        [void][Windows.Forms.MessageBox]::Show((T "重启托盘失败：$($_.Exception.Message)" "Could not restart the tray: $($_.Exception.Message)"), $appName, 'OK', 'Error')
     }
 })
 
@@ -1317,7 +1365,7 @@ $completeDriftCheck = {
         $items = $p.EndInvoke($async)
         if ($p.HadErrors) {
             $driftNow = $true
-            $reasonNow = "无法读取本地 Clash 控制器状态：$($p.Streams.Error[0])"
+            $reasonNow = T "无法读取本地 Clash 控制器状态：$($p.Streams.Error[0])" "Could not read the local Clash controller: $($p.Streams.Error[0])"
         } elseif ($items -and $items.Count -gt 0) {
             $res = $items[-1]
             $driftNow = [bool]$res.Drifted
@@ -1325,7 +1373,7 @@ $completeDriftCheck = {
         }
     } catch {
         $driftNow = $true
-        $reasonNow = "无法读取本地 Clash 控制器状态：$($_.Exception.Message)"
+        $reasonNow = T "无法读取本地 Clash 控制器状态：$($_.Exception.Message)" "Could not read the local Clash controller: $($_.Exception.Message)"
     } finally {
         $p.Dispose()
     }
@@ -1377,7 +1425,7 @@ $tunTimer.Add_Tick({
             $p.Runspace = Get-DriftWatcherRunspace
             [void]$p.AddScript({
                 param($pinUpstream, $fingerprint, $extraIps, $blockIpv6, $requiredTunName)
-                Test-MihomoControllerDrift ([bool]$pinUpstream) ([string]$fingerprint) ([string[]]$extraIps) ([bool]$blockIpv6) ([string]$requiredTunName)
+                Test-MihomoControllerDrift ([bool]$pinUpstream) ([string]$fingerprint) ([string[]]$extraIps) ([bool]$blockIpv6) ([string]$requiredTunName) $script:IsZh
             }.ToString()).AddArgument([bool]$active.PinUpstreamIps).AddArgument([string]$state.UpstreamFingerprint).AddArgument([string[]]$active.ExtraAllowedIps).AddArgument([bool]$active.BlockPhysicalIpv6).AddArgument([string]$requiredTun)
             $watcherPending.Pipeline = $p
             $watcherPending.Async = $p.BeginInvoke()
@@ -1385,7 +1433,7 @@ $tunTimer.Add_Tick({
             $watcherPollTimer.Start()
         } catch {
             $p.Dispose()
-            $reasonNow = "无法启动控制器漂移巡检：$($_.Exception.Message)"
+            $reasonNow = T "无法启动控制器漂移巡检：$($_.Exception.Message)" "Could not start the controller drift check: $($_.Exception.Message)"
             if (!$state.ControllerDrift -or $state.ControllerDriftReason -ne $reasonNow) {
                 $state.ControllerDrift = $true
                 $state.ControllerDriftReason = $reasonNow
@@ -1421,6 +1469,7 @@ try {
     } finally {
         $graphics.Dispose()
     }
+    $fontSelector.DropDownWidth = $previewLabel.Width
     $form.ResumeLayout($true)
     [Windows.Forms.Application]::Run($form)
 } finally {
