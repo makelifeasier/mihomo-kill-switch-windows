@@ -1,0 +1,292 @@
+// Pure rule-plan generation for Application Protection. No WFP calls here, so every
+// rule can be inspected and simulated offline before the executor turns it into filters.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+
+namespace MihomoAppGuard
+{
+    public enum PlanLayer { ConnectV4, ConnectV6, RecvAcceptV4, RecvAcceptV6, ListenV4, ListenV6 }
+    public enum PlanAction { Permit, Block }
+    public enum PlanField { AppId, RemoteAddressV4, RemoteAddressV6, RemotePort, LocalPort, Protocol, LoopbackFlag }
+    public enum Hosting { Persistent, Session }
+
+    public sealed class PlanCondition
+    {
+        public PlanField Field;
+        public int IdentitySlot = -1;    // AppId: index into RulePlan.Identities
+        public byte[] Address;           // network-order bytes; full-length match (/32 or /128)
+        public int Number;               // port or protocol
+    }
+
+    public sealed class PlanFilter
+    {
+        public Guid Key;
+        public PlanLayer Layer;
+        public PlanAction Action;
+        public byte Weight;              // 0-15 inside the product sublayer
+        public string Name;
+        public List<PlanCondition> Conditions = new List<PlanCondition>();
+    }
+
+    public enum PlanIdentityKind { Selected = 1, ProtectedProxy = 2 }
+
+    public sealed class PlanIdentity
+    {
+        public PlanIdentityKind Kind;
+        public string Path;              // normalized Win32 path, for display and verification
+        public IdentityRole Role;
+    }
+
+    public sealed class RulePlan
+    {
+        public Hosting Hosting;
+        public Guid ProviderKey;
+        public Guid SublayerKey;
+        public int ProxyPort;
+        public List<PlanIdentity> Identities = new List<PlanIdentity>();
+        public List<PlanFilter> Filters = new List<PlanFilter>();
+        public string PolicyFingerprint;
+    }
+
+    public static class ProductKeys
+    {
+        // Product-owned WFP objects. Cleanup is restricted to these keys and to objects that reference
+        // these providers; nothing else on the machine is enumerated for deletion.
+        public static readonly Guid PersistentProvider = new Guid("e9a95a75-8a7f-4e77-8292-ab2e24cf0346");
+        public static readonly Guid PersistentSublayer = new Guid("0eab61bb-6874-4726-a348-8c3f7db5b8a7");
+        public static readonly Guid SessionProvider = new Guid("981d1355-43f8-4569-be85-6e814639be7b");
+        public static readonly Guid SessionSublayer = new Guid("c51d616a-dcc3-44e0-ae0b-bcf2fe470f54");
+        private static readonly Guid FilterNamespace = new Guid("a69cea08-fa47-4011-83bf-6e471016080e");
+
+        // Experimental prototype (19dad00) keys, removed by emergency cleanup only.
+        public static readonly Guid PrototypeSublayer = new Guid("cb19999a-d0fb-4f5f-be64-481db47f5800");
+
+        // Sits just above the global switch slots (0xF000/0xF001) and below Native-Claude-Guard (0xF100).
+        // Blocks win across sublayers regardless of weight; weight only orders us against hard permits.
+        public const ushort SublayerWeight = 0xF002;
+
+        public const int MaxRulesPerSlot = 16;
+        public const int MaxSlots = 64;
+
+        public static Guid FilterKey(Hosting hosting, PlanIdentityKind kind, int slot, int rule)
+        {
+            if (slot < 0 || slot >= MaxSlots || rule < 0 || rule >= MaxRulesPerSlot) throw new ArgumentOutOfRangeException("slot");
+            byte[] b = FilterNamespace.ToByteArray();
+            b[12] = hosting == Hosting.Persistent ? (byte)0x01 : (byte)0x02;
+            b[13] = (byte)kind;
+            b[14] = (byte)slot;
+            b[15] = (byte)rule;
+            return new Guid(b);
+        }
+
+        /// <summary>Every key this product could have installed, for idempotent cleanup by key.</summary>
+        public static IEnumerable<Guid> AllPossibleFilterKeys(Hosting hosting)
+        {
+            foreach (PlanIdentityKind kind in new[] { PlanIdentityKind.Selected, PlanIdentityKind.ProtectedProxy })
+                for (int slot = 0; slot < MaxSlots; slot++)
+                    for (int rule = 0; rule < MaxRulesPerSlot; rule++)
+                        yield return FilterKey(hosting, kind, slot, rule);
+        }
+
+        public static IEnumerable<Guid> PrototypeFilterKeys()
+        {
+            for (int slot = 0; slot < 16; slot++)
+                for (int rule = 0; rule < 3; rule++)
+                {
+                    byte[] bytes = PrototypeSublayer.ToByteArray();
+                    bytes[14] = (byte)(slot + 1);
+                    bytes[15] = (byte)rule;
+                    yield return new Guid(bytes);
+                }
+        }
+
+        public static bool IsProductFilterKey(Guid key)
+        {
+            byte[] a = key.ToByteArray();
+            byte[] n = FilterNamespace.ToByteArray();
+            for (int i = 0; i < 12; i++) if (a[i] != n[i]) return false;
+            return (a[12] == 1 || a[12] == 2) && (a[13] == 1 || a[13] == 2) && a[14] < MaxSlots && a[15] < MaxRulesPerSlot;
+        }
+    }
+
+    public static class RulePlanner
+    {
+        public const int TcpProtocol = 6;
+        public const int UdpProtocol = 17;
+
+        /// <summary>
+        /// Selected identities may only open TCP to 127.0.0.1:proxyPort and accept loopback connections.
+        /// The protected proxy may only reach its configured first hops and accept loopback connections.
+        /// Only the protected proxy image may listen on proxyPort. Nothing else on the machine matches.
+        /// </summary>
+        public static RulePlan Build(AppPolicy policy, Hosting hosting)
+        {
+            if (policy == null || !policy.Enabled) throw new PolicyException("Cannot plan rules for a disabled policy.");
+            var plan = new RulePlan {
+                Hosting = hosting,
+                ProviderKey = hosting == Hosting.Persistent ? ProductKeys.PersistentProvider : ProductKeys.SessionProvider,
+                SublayerKey = hosting == Hosting.Persistent ? ProductKeys.PersistentSublayer : ProductKeys.SessionSublayer,
+                ProxyPort = policy.ProtectedProxy.Port,
+                PolicyFingerprint = policy.Fingerprint()
+            };
+            int port = policy.ProtectedProxy.Port;
+            byte[] loopback4 = IPAddress.Loopback.GetAddressBytes();
+
+            for (int i = 0; i < policy.Applications.Count; i++)
+            {
+                SelectedIdentity app = policy.Applications[i];
+                int id = plan.Identities.Count;
+                plan.Identities.Add(new PlanIdentity { Kind = PlanIdentityKind.Selected, Path = app.Path, Role = app.Role });
+                int rule = 0;
+                string tag = "app " + i.ToString(CultureInfo.InvariantCulture);
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Permit, 15, tag + " protected proxy endpoint",
+                    App(id), Loop(), Addr(PlanField.RemoteAddressV4, loopback4), Num(PlanField.Protocol, TcpProtocol), Num(PlanField.RemotePort, port));
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Block, 1, tag + " block IPv4 connect", App(id));
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV6, PlanAction.Block, 1, tag + " block IPv6 connect", App(id));
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Permit, 15, tag + " accept loopback IPv4", App(id), Loop());
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Block, 1, tag + " block IPv4 accept", App(id));
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Permit, 15, tag + " accept loopback IPv6", App(id), Loop());
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Block, 1, tag + " block IPv6 accept", App(id));
+            }
+
+            ProtectedProxySettings pp = policy.ProtectedProxy;
+            int proxyId = plan.Identities.Count;
+            plan.Identities.Add(new PlanIdentity { Kind = PlanIdentityKind.ProtectedProxy, Path = pp.Executable, Role = IdentityRole.Application });
+            int r = 0;
+            for (int h = 0; h < pp.FirstHops.Count; h++)
+            {
+                HopEndpoint hop = pp.FirstHops[h];
+                IPAddress ip = hop.ParsedAddress;
+                bool v4 = ip.AddressFamily == AddressFamily.InterNetwork;
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 0, r++, v4 ? PlanLayer.ConnectV4 : PlanLayer.ConnectV6, PlanAction.Permit, 15,
+                    "protected proxy first hop " + h.ToString(CultureInfo.InvariantCulture),
+                    App(proxyId), Addr(v4 ? PlanField.RemoteAddressV4 : PlanField.RemoteAddressV6, ip.GetAddressBytes()),
+                    Num(PlanField.Protocol, hop.Protocol == "udp" ? UdpProtocol : TcpProtocol), Num(PlanField.RemotePort, hop.Port));
+            }
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 0, r++, PlanLayer.ConnectV4, PlanAction.Block, 1, "protected proxy block other IPv4", App(proxyId));
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 0, r++, PlanLayer.ConnectV6, PlanAction.Block, 1, "protected proxy block other IPv6", App(proxyId));
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 0, r++, PlanLayer.RecvAcceptV4, PlanAction.Permit, 15, "protected proxy accept loopback IPv4", App(proxyId), Loop());
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 0, r++, PlanLayer.RecvAcceptV4, PlanAction.Block, 1, "protected proxy block IPv4 accept", App(proxyId));
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 0, r++, PlanLayer.RecvAcceptV6, PlanAction.Permit, 15, "protected proxy accept loopback IPv6", App(proxyId), Loop());
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 0, r++, PlanLayer.RecvAcceptV6, PlanAction.Block, 1, "protected proxy block IPv6 accept", App(proxyId));
+            // Listener ownership: a loopback port does not authenticate its listener, so reserve it.
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 0, PlanLayer.ListenV4, PlanAction.Permit, 15, "protected port listener (owner)", App(proxyId), Num(PlanField.LocalPort, port));
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 1, PlanLayer.ListenV4, PlanAction.Block, 14, "protected port listener (others)", Num(PlanField.LocalPort, port));
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 2, PlanLayer.ListenV6, PlanAction.Permit, 15, "protected port listener IPv6 (owner)", App(proxyId), Num(PlanField.LocalPort, port));
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 3, PlanLayer.ListenV6, PlanAction.Block, 14, "protected port listener IPv6 (others)", Num(PlanField.LocalPort, port));
+            return plan;
+        }
+
+        private static void Add(RulePlan plan, Hosting hosting, PlanIdentityKind kind, int slot, int rule, PlanLayer layer,
+            PlanAction action, byte weight, string name, params PlanCondition[] conditions)
+        {
+            var f = new PlanFilter {
+                Key = ProductKeys.FilterKey(hosting, kind, slot, rule),
+                Layer = layer, Action = action, Weight = weight,
+                Name = "Mihomo app protection - " + name
+            };
+            f.Conditions.AddRange(conditions);
+            plan.Filters.Add(f);
+        }
+
+        private static PlanCondition App(int identity) { return new PlanCondition { Field = PlanField.AppId, IdentitySlot = identity }; }
+        private static PlanCondition Loop() { return new PlanCondition { Field = PlanField.LoopbackFlag }; }
+        private static PlanCondition Num(PlanField field, int value) { return new PlanCondition { Field = field, Number = value }; }
+        private static PlanCondition Addr(PlanField field, byte[] address) { return new PlanCondition { Field = field, Address = address }; }
+
+        public static bool IsV6Layer(PlanLayer layer)
+        {
+            return layer == PlanLayer.ConnectV6 || layer == PlanLayer.RecvAcceptV6 || layer == PlanLayer.ListenV6;
+        }
+
+        /// <summary>Structural invariants checked before any WFP call and by the offline tests.</summary>
+        public static void AssertInvariants(RulePlan plan)
+        {
+            var keys = new HashSet<Guid>();
+            foreach (PlanFilter f in plan.Filters)
+            {
+                if (!keys.Add(f.Key)) throw new InvalidOperationException("Duplicate filter key " + f.Key);
+                if (!ProductKeys.IsProductFilterKey(f.Key)) throw new InvalidOperationException("Filter key outside product namespace: " + f.Name);
+                if (f.Weight > 15) throw new InvalidOperationException("Weight out of range: " + f.Name);
+                bool hasApp = false, hasLocalPort = false;
+                foreach (PlanCondition c in f.Conditions)
+                {
+                    if (c.Field == PlanField.AppId)
+                    {
+                        if (c.IdentitySlot < 0 || c.IdentitySlot >= plan.Identities.Count) throw new InvalidOperationException("Bad identity slot: " + f.Name);
+                        hasApp = true;
+                    }
+                    if (c.Field == PlanField.LocalPort) hasLocalPort = true;
+                    if (c.Field == PlanField.RemoteAddressV4 && (IsV6Layer(f.Layer) || c.Address == null || c.Address.Length != 4))
+                        throw new InvalidOperationException("IPv4 address on wrong layer: " + f.Name);
+                    if (c.Field == PlanField.RemoteAddressV6 && (!IsV6Layer(f.Layer) || c.Address == null || c.Address.Length != 16))
+                        throw new InvalidOperationException("IPv6 address on wrong layer: " + f.Name);
+                }
+                bool listen = f.Layer == PlanLayer.ListenV4 || f.Layer == PlanLayer.ListenV6;
+                // Every filter is scoped to a selected identity, except the listen reservation, which is scoped to one port.
+                if (!hasApp && !(listen && hasLocalPort)) throw new InvalidOperationException("Unscoped filter: " + f.Name);
+                if (f.Action == PlanAction.Permit && !hasApp) throw new InvalidOperationException("Permit without identity: " + f.Name);
+            }
+        }
+    }
+
+    /// <summary>Request facts fed to the offline arbitration simulator.</summary>
+    public sealed class SimRequest
+    {
+        public PlanLayer Layer;
+        public int IdentitySlot = -1;   // -1 = an unselected program
+        public IPAddress Remote;
+        public int RemotePort;
+        public int LocalPort;
+        public int Protocol;
+        public bool Loopback;
+    }
+
+    public enum SimVerdict { NoMatch, Permit, Block }
+
+    /// <summary>
+    /// Evaluates a plan the way WFP arbitrates inside one sublayer: the highest-weight matching filter
+    /// decides. NoMatch means this product's sublayer has no opinion and other policy applies.
+    /// </summary>
+    public static class PlanSimulator
+    {
+        public static SimVerdict Classify(RulePlan plan, SimRequest req)
+        {
+            PlanFilter winner = null;
+            foreach (PlanFilter f in plan.Filters)
+            {
+                if (f.Layer != req.Layer || !Matches(f, req)) continue;
+                if (winner == null || f.Weight > winner.Weight) winner = f;
+            }
+            if (winner == null) return SimVerdict.NoMatch;
+            return winner.Action == PlanAction.Permit ? SimVerdict.Permit : SimVerdict.Block;
+        }
+
+        private static bool Matches(PlanFilter f, SimRequest req)
+        {
+            foreach (PlanCondition c in f.Conditions)
+            {
+                switch (c.Field)
+                {
+                    case PlanField.AppId: if (req.IdentitySlot != c.IdentitySlot) return false; break;
+                    case PlanField.LoopbackFlag: if (!req.Loopback) return false; break;
+                    case PlanField.Protocol: if (req.Protocol != c.Number) return false; break;
+                    case PlanField.RemotePort: if (req.RemotePort != c.Number) return false; break;
+                    case PlanField.LocalPort: if (req.LocalPort != c.Number) return false; break;
+                    case PlanField.RemoteAddressV4:
+                    case PlanField.RemoteAddressV6:
+                        if (req.Remote == null) return false;
+                        byte[] a = req.Remote.GetAddressBytes();
+                        if (a.Length != c.Address.Length) return false;
+                        for (int i = 0; i < a.Length; i++) if (a[i] != c.Address[i]) return false;
+                        break;
+                    default: return false;
+                }
+            }
+            return true;
+        }
+    }
+}

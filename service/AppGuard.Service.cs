@@ -1,0 +1,266 @@
+// Entry point for MihomoAppGuard.exe: the Windows service, the tray-bound session host, and CLI verbs.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Security.Principal;
+using System.ServiceProcess;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+namespace MihomoAppGuard
+{
+    public sealed class AppGuardService : ServiceBase
+    {
+        private AppGuardEngine engine;
+        private PipeServer server;
+        private IRuleExecutor executor;
+
+        public AppGuardService()
+        {
+            ServiceName = AppGuardConstants.ServiceName;
+            CanStop = true;
+            CanShutdown = true;
+            AutoLog = true;
+        }
+
+        protected override void OnStart(string[] args)
+        {
+            // Take ownership of the machine-state directory before reading anything from it.
+            try { FilePolicyStore.EnsureProtectedDirectory(FilePolicyStore.DefaultDirectory); }
+            catch (Exception ex) { EventLog.WriteEntry("Could not lock " + FilePolicyStore.DefaultDirectory + ": " + ex.Message, EventLogEntryType.Warning); }
+            HostParts parts = Program.CreateHost(Hosting.Persistent);
+            executor = parts.Executor;
+            engine = parts.Engine;
+            engine.Start(true);
+            server = new PipeServer(AppGuardConstants.PipeName, engine, new ElevatedAdminAuthorizer(), AppGuardConstants.RequestTimeoutMs);
+            server.Start();
+        }
+
+        protected override void OnStop() { Shutdown(); }
+        protected override void OnShutdown() { Shutdown(); }
+
+        // Stopping the service (crash, upgrade, SCM stop, OS shutdown) leaves persistent rules in place.
+        // Protected applications fail closed until the service starts again or a user disables protection.
+        private void Shutdown()
+        {
+            if (server != null) { server.Dispose(); server = null; }
+            if (engine != null) { engine.Dispose(); engine = null; }
+            if (executor != null) { executor.Dispose(); executor = null; }
+        }
+    }
+
+    public sealed class HostParts
+    {
+        public IRuleExecutor Executor;
+        public AppGuardEngine Engine;
+    }
+
+    public static class Program
+    {
+        public const string SessionPipeName = AppGuardConstants.PipeName + ".session";
+
+        public static string ExePath { get { return Assembly.GetExecutingAssembly().Location; } }
+        public static string InstallRoot { get { return Path.GetDirectoryName(ExePath); } }
+        public static string PolicyPath { get { return Path.Combine(FilePolicyStore.DefaultDirectory, "app-policy.json"); } }
+
+        public static HostParts CreateHost(Hosting hosting)
+        {
+            var executor = new WfpRuleExecutor(hosting);
+            var sockets = new IpHelperSocketTable();
+            string work = Path.Combine(FilePolicyStore.DefaultDirectory, "protected-run");
+            var supervisor = new ProxySupervisor(sockets, work);
+            var options = new EngineOptions {
+                InstallRoot = InstallRoot,
+                ForeignHostingFilterCount = CountFilters
+            };
+            var store = new FilePolicyStore(PolicyPath) { UntrustedWriter = FileTrust.UntrustedWriter };
+            var engine = new AppGuardEngine(hosting, executor, store, sockets, supervisor, options);
+            return new HostParts { Executor = executor, Engine = engine };
+        }
+
+        private static int CountFilters(Hosting which)
+        {
+            if (which == Hosting.Session) return WfpInspect.CountSessionFilters();
+            // A persistent executor opens a short-lived, non-dynamic handle per call and only reads here.
+            using (var probe = new WfpRuleExecutor(Hosting.Persistent)) return probe.ListProductFilters().Count;
+        }
+
+        public static int Main(string[] args)
+        {
+            if (args.Length == 0)
+            {
+                ServiceBase.Run(new AppGuardService());
+                return 0;
+            }
+            try
+            {
+                switch (args[0])
+                {
+                    case "--session": return RunSession(args);
+                    case "--emergency-remove": return EmergencyRemove();
+                    case "--status": return Client("status", null, Has(args, "--session"));
+                    case "--disable": return Client("disable", null, Has(args, "--session"));
+                    case "--verify-now": return Client("verify-now", null, Has(args, "--session"));
+                    case "--get-policy": return Client("get-policy", null, Has(args, "--session"));
+                    case "--apply":
+                    {
+                        if (args.Length < 2) return Usage();
+                        var extra = new Dictionary<string, object>();
+                        extra["Policy"] = PolicyJson.ParseValue(File.ReadAllText(args[1], Encoding.UTF8));
+                        return Client("apply", extra, Has(args, "--session"));
+                    }
+                    case "--uninstall-check": return UninstallCheck();
+                    default: return Usage();
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("ERROR: " + ex.Message);
+                return 1;
+            }
+        }
+
+        private static bool Has(string[] args, string flag)
+        {
+            return Array.IndexOf(args, flag) > 0;
+        }
+
+        private static int Usage()
+        {
+            Console.Error.WriteLine("MihomoAppGuard.exe [--status|--disable|--verify-now|--get-policy] [--session]");
+            Console.Error.WriteLine("MihomoAppGuard.exe --apply POLICY.json [--session]");
+            Console.Error.WriteLine("MihomoAppGuard.exe --session --parent PID   (tray-bound host; rules end when PID exits)");
+            Console.Error.WriteLine("MihomoAppGuard.exe --emergency-remove       (elevated; removes product-owned rules only)");
+            Console.Error.WriteLine("MihomoAppGuard.exe --uninstall-check        (exit 0 when no product rules remain)");
+            return 2;
+        }
+
+        private static bool IsElevated()
+        {
+            using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+
+        private static int Client(string command, Dictionary<string, object> extra, bool session)
+        {
+            string pipe = session ? SessionPipeName : AppGuardConstants.PipeName;
+            var req = extra != null ? new Dictionary<string, object>(extra) : new Dictionary<string, object>();
+            req["Command"] = command;
+            var json = new JavaScriptSerializer { MaxJsonLength = AppGuardConstants.MaxFrameBytes };
+            // verify-now can run a 15 s egress check plus a first-hop check; leave room for both.
+            string reply = AppGuardClient.Send(pipe, json.Serialize(req), ExePath, 30000);
+            Console.WriteLine(reply);
+            var d = PolicyJson.ParseValue(reply) as Dictionary<string, object>;
+            object ok;
+            return d != null && d.TryGetValue("Ok", out ok) && ok is bool && (bool)ok ? 0 : 1;
+        }
+
+        /// <summary>
+        /// Idempotent and usable when the service is broken: removes only product-owned persistent and prototype
+        /// objects, then records the policy as disabled so a restarted service does not reinstall them.
+        /// </summary>
+        private static int EmergencyRemove()
+        {
+            if (!IsElevated()) { Console.Error.WriteLine("ERROR: run from an elevated administrator prompt."); return 1; }
+            int exit = 0;
+            // A running service would re-install its in-memory plan on its next self-heal, so stop it first.
+            // Its persistent rules stay until the removal below; a session host must be stopped by closing its tray.
+            try
+            {
+                using (var sc = new ServiceController(AppGuardConstants.ServiceName))
+                {
+                    if (sc.Status != ServiceControllerStatus.Stopped)
+                    {
+                        if (sc.Status != ServiceControllerStatus.StopPending) sc.Stop();
+                        sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+                        Console.WriteLine("service: stopped (start it again with: sc start " + AppGuardConstants.ServiceName + ")");
+                    }
+                }
+            }
+            catch (InvalidOperationException) { Console.WriteLine("service: not installed or not running"); }
+            catch (System.ServiceProcess.TimeoutException) { Console.Error.WriteLine("service: did not stop within 30 s; continuing (safe to retry)"); exit = 1; }
+            try
+            {
+                var store = new FilePolicyStore(PolicyPath);
+                string json = store.Load();
+                if (json != null)
+                {
+                    AppPolicy p;
+                    try { p = PolicyJson.Parse(json).Policy; }
+                    catch (PolicyException) { p = AppPolicy.CreateDisabledDefault(); }
+                    p.Enabled = false;
+                    store.Save(PolicyJson.Serialize(p));
+                    Console.WriteLine("policy: marked disabled");
+                }
+            }
+            catch (Exception ex) { Console.Error.WriteLine("policy: could not mark disabled: " + ex.Message); exit = 1; }
+            try
+            {
+                foreach (string line in WfpRuleExecutor.EmergencyRemove()) Console.WriteLine(line);
+            }
+            catch (Exception ex) { Console.Error.WriteLine("wfp: " + ex.Message + " (safe to retry)"); exit = 1; }
+            Console.WriteLine(exit == 0 ? "EMERGENCY_REMOVE_OK" : "EMERGENCY_REMOVE_INCOMPLETE");
+            return exit;
+        }
+
+        private static int UninstallCheck()
+        {
+            bool present = WfpRuleExecutor.AnyProductObjectsPresent();
+            Console.WriteLine(present ? "APP_RULES_PRESENT" : "APP_RULES_ABSENT");
+            return present ? 3 : 0;
+        }
+
+        private static int RunSession(string[] args)
+        {
+            if (!IsElevated()) { Console.Error.WriteLine("ERROR: the session host must run elevated."); return 1; }
+            int parentIndex = Array.IndexOf(args, "--parent");
+            int parentPid;
+            if (parentIndex < 0 || parentIndex + 1 >= args.Length || !int.TryParse(args[parentIndex + 1], NumberStyles.None, CultureInfo.InvariantCulture, out parentPid))
+                return Usage();
+            Process parent;
+            try { parent = Process.GetProcessById(parentPid); }
+            catch (ArgumentException) { Console.Error.WriteLine("ERROR: parent process is not running."); return 1; }
+
+            using (var singleton = new Mutex(false, @"Global\MihomoAppGuardSessionHost"))
+            {
+                bool owned;
+                try { owned = singleton.WaitOne(0); }
+                catch (AbandonedMutexException) { owned = true; }
+                if (!owned) { Console.Error.WriteLine("ERROR: a session host is already running."); return 1; }
+                try
+                {
+                    HostParts parts = CreateHost(Hosting.Session);
+                    using (parts.Executor)
+                    using (parts.Engine)
+                    using (var server = new PipeServer(SessionPipeName, parts.Engine, new ElevatedAdminAuthorizer(), AppGuardConstants.RequestTimeoutMs))
+                    {
+                        parts.Engine.Start(true);
+                        server.Start();
+                        Console.WriteLine("SESSION_HOST_READY");
+                        // Rules end with this process: when the tray exits, the dynamic WFP session closes.
+                        parent.WaitForExit();
+                    }
+                }
+                finally { singleton.ReleaseMutex(); }
+            }
+            return 0;
+        }
+    }
+
+    internal static class WfpInspect
+    {
+        /// <summary>Counts session-hosted product filters visible from outside the session host.</summary>
+        public static int CountSessionFilters()
+        {
+            using (var reader = new WfpRuleExecutor(Hosting.Session))
+            {
+                // A fresh dynamic session sees other sessions' objects but owns none of its own.
+                return reader.ListProductFilters().Count;
+            }
+        }
+    }
+}

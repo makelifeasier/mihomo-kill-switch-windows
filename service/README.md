@@ -1,0 +1,148 @@
+# Application Protection (MihomoAppGuard)
+
+Application Protection restricts **selected programs** so that they can reach the network only through a
+dedicated, pinned protected proxy. It is an explicit opt-in next to the existing **Global Protection**
+(`Clash-Kill-Switch.ps1`/`Tray.ps1`), which keeps its defaults and behavior. Unselected programs keep
+ordinary internet, domestic and LAN access.
+
+Status: guest testing pending. Everything here is built and checked offline only. See
+`tests/guest/README.md` for the live matrix; nothing in this document is a live result.
+
+## Components
+
+| Path | Role |
+| --- | --- |
+| `service/AppGuard.Policy.cs` | Machine policy schema (v1), strict JSON, validation, schema 0 (prototype) migration |
+| `service/AppGuard.Plan.cs` | Pure rule plan, product keys, invariants, arbitration simulator |
+| `service/AppGuard.Wfp.cs` | WFP executor: provider, sublayer, transactions, ownership-scoped cleanup, layer/field self-check |
+| `service/AppGuard.Net.cs` | Owner-PID socket tables; listener ownership, first-hop and selected-socket classifiers |
+| `service/AppGuard.Verify.cs` | Protected proxy supervisor, config lint, file trust, egress observer, drift tracker |
+| `service/AppGuard.Ipc.cs` | Named pipe protocol, ACL, authorization, client with server-image check |
+| `service/AppGuard.Engine.cs` | Single writer: apply/disable/reconcile/self-heal, status |
+| `service/AppGuard.Service.cs` | `MihomoAppGuard.exe`: service, session host, CLI |
+| `AppProtection.ps1` | Tray page (dot-sourced by `Tray.ps1`) |
+
+## Rule ownership
+
+* One writer. The `MihomoAppGuard` service (LocalSystem) owns persistent application rules. When service
+  hosting is turned off, a tray-bound session host (`MihomoAppGuard.exe --session --parent <trayPid>`) owns
+  dynamic rules instead. The tray and CLI only send requests.
+* Product objects: persistent provider `e9a95a75-8a7f-4e77-8292-ab2e24cf0346` and sublayer
+  `0eab61bb-6874-4726-a348-8c3f7db5b8a7` (weight `0xF002`); session provider `981d1355-…` and sublayer
+  `c51d616a-…`. Filter keys are deterministic in namespace `a69cea08-…` (byte 12: 1 persistent, 2 session;
+  byte 13: identity kind; bytes 14–15: slot and rule).
+* Cleanup removes only objects that are in a product sublayer, reference a product provider, or carry a
+  product key (`WfpRuleExecutor.Classify`). Global Protection slots (`f0b8df84-…ca/cb`) and
+  Native-Claude-Guard (`65f4797f-…`) are never touched.
+* The provider deliberately names no service: BFE can load a provider's filters disabled at boot when its
+  named service is not auto-start. Filters that BFE reports as disabled are counted as missing and re-added.
+* Machine state lives in `%ProgramData%\MihomoKillSwitch`, which the service locks at start (owner
+  Administrators, protected DACL for SYSTEM and Administrators only, including `pending\` and `protected\`).
+  A policy file that is not admin-only is not loaded, the tray refuses to stage changes into an unlocked folder,
+  and Global Protection ignores an untrusted policy file.
+* The dedicated proxy runs in a kill-on-close job, so it never outlives its host (stop, crash, or a session host
+  killed by the tray).
+* Replacement is one WFP transaction: ensure provider/sublayer, delete owned filters, add the new plan,
+  commit. Any failure aborts; the previous rules stay. If saving the policy fails after commit, the previous
+  plan is re-applied. If that also fails, status reports `Inconsistent`.
+* Global and application modes are separate sublayers and never edit each other. A block in either wins,
+  so switching between them has no state that is more open than either mode alone. When application mode is
+  on, Global Protection additionally permits the dedicated proxy image to its first hops only
+  (`Get-AppProtectionGlobalAllowance`).
+
+## Rules for one selected identity
+
+| Layer | Action | Conditions |
+| --- | --- | --- |
+| ALE connect v4 | permit (w15) | app ID, loopback flag, `127.0.0.1`, TCP, protected port |
+| ALE connect v4 / v6 | block (w1) | app ID |
+| ALE recv-accept v4 / v6 | permit (w15) | app ID, loopback flag |
+| ALE recv-accept v4 / v6 | block (w1) | app ID |
+
+Protected proxy image: connect permits to each configured first hop (address, port, protocol), everything
+else blocked; inbound only from loopback. **Listener ownership:** `ALE_AUTH_LISTEN` v4/v6 permit for the proxy
+image on the protected port, block for every other image on that port.
+
+Selected programs default to **no** direct domestic or LAN exceptions. No exception mechanism is implemented.
+
+## Listener trust boundary
+
+A loopback address and port authorize a socket but do not identify the listener. The protected path is
+therefore a **dedicated Mihomo copy** under `<install>\protected\`, started by the host with an
+admin-only config, and:
+
+1. WFP pins its egress to configured first hops, so a rule that selects `DIRECT` fails closed;
+2. WFP reserves the protected port for that image (`ALE_AUTH_LISTEN`);
+3. the host checks the listener owner PID → image at start and in status, refuses to start when the port is
+   occupied or another instance of the image runs outside the host, and restarts it with backoff on exit;
+4. config drift (hash change since start) is reported; the running process keeps its start-time config.
+
+A shared Mihomo instance (for example Clash Verge's core) is never accepted as the protected proxy.
+
+## Identities
+
+* Exact normalized Win32 path of the image that opens the socket (`FwpmGetAppIdFromFileName0`). Paths must be
+  absolute drive-letter paths on fixed drives; UNC, device, stream, relative, 8.3 and non-canonical forms are
+  rejected. Duplicates are rejected by path and by resolved app ID (hard links, aliases).
+* Helpers (for example `msedgewebview2.exe`) need an explicit Helper role and acknowledgement: every program
+  that delegates to them is restricted, and requests they do not carry are not covered. `svchost.exe`,
+  shells and desktop hosts are refused.
+* Packaged (MSIX) apps are not supported: their image paths change on update and package identity has not
+  been tied to actual sockets.
+* Browsers: selecting `chrome.exe`/`msedge.exe` covers every profile and tab of that installation, because
+  their network service runs in the same image. A single profile cannot be selected.
+* A missing executable keeps its rules (they match the path if the file returns); status reports it. If startup
+  cannot re-validate the stored policy, the service adopts the installed rules, reports `Inconsistent`, and keeps
+  supervising the proxy; it never removes rules for that reason.
+
+## Status
+
+`RulesActive`, `IdentityVerified` and `ProxyPathVerified` are separate fields. First-hop and egress checks are
+reported separately again, with verdicts `Match`, `Mismatch`, `MissingExpectation`, `NoActiveUpstream`,
+`NotObservable`, `ProxyUnavailable`, `ProxyRefused`, `Timeout`, `TlsFailure`, `HttpError`, `Malformed`,
+and `DRIFT`/`RECOVERED` events. An exit-IP match is an address match only; it does not establish route
+attribution or address type. Observed addresses are never logged; a per-run keyed tag is shown instead.
+Verification never changes rules. DNS is always reported `NOT_PROTECTED`.
+
+## Lifetime
+
+| Event | Service hosting on | Service hosting off |
+| --- | --- | --- |
+| Tray exits | rules stay | rules end |
+| Service stop, crash, upgrade | rules stay; selected apps fail closed until the proxy returns | n/a |
+| Reboot | persistent rules reload with BFE; window before BFE is unverified | rules end |
+| Explicit disable | rules removed | rules removed |
+| Uninstall | refused while rules exist | refused while rules exist |
+
+## Commands
+
+```powershell
+$g = 'C:\Program Files\Mihomo-Kill-Switch\MihomoAppGuard.exe'
+& $g --status                 # any local user; no addresses in output
+& $g --apply C:\path\policy.json   # elevated administrator
+& $g --verify-now             # elevated
+& $g --disable                # elevated; explicit user disable
+& $g --emergency-remove       # elevated; works without the service; safe to repeat
+& $g --uninstall-check        # exit 0 when no application rules remain
+```
+
+Add `--session` to talk to the tray-bound session host.
+
+## Not covered (reported as such)
+
+DNS through the Windows DNS Client; delegated requests by other processes; packaged apps; ICMP/raw sockets
+(unverified); boot window before BFE loads persistent filters and BFE interruption (unverified); flows
+authorized before a commit depend on ALE reauthorization (guest matrix). The dedicated proxy runs as a child
+of the LocalSystem service; running it under a less privileged account is a follow-up.
+
+## Cleanup and rollback
+
+1. Tray → App Protection → Disable, or `MihomoAppGuard.exe --disable`.
+2. If the service is broken: `MihomoAppGuard.exe --emergency-remove` (repeatable). It stops the service
+   (otherwise its self-heal would reinstall the rules), marks the policy disabled, and deletes product filters, the product sublayer and provider, and leftover prototype filters.
+   Session-hosted rules end when their tray exits.
+3. Check: `MihomoAppGuard.exe --uninstall-check` exits 0; `netsh wfp show filters` lists no product key.
+4. Uninstall removes the service only if its binary path is inside the install directory, plus
+   `app-policy.json`, `pending\` and `protected-run\` under `%ProgramData%\MihomoKillSwitch`. The user's
+   protected proxy config is kept.
+5. In a guest, revert to the snapshot if anything above fails.
