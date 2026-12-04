@@ -416,6 +416,7 @@ namespace MihomoKillSwitchSetup
             List<string> backedUpFiles = new List<string>();
             bool hadExistingDir = Directory.Exists(targetDir);
             bool keepBackup = false;
+            bool serviceWasStopped = false;
 
             try
             {
@@ -454,6 +455,10 @@ namespace MihomoKillSwitchSetup
                 try
                 {
                     Program.StopRunningTrayForInstallDir(targetDir);
+                    // Upgrade: stopping the service leaves persistent application rules in place (fail closed).
+                    serviceWasStopped = Program.StopAppGuardService(targetDir);
+                    // Session hosts and protected proxies hold image files open; they exit with the tray but asynchronously.
+                    Program.StopProductProcesses(targetDir);
                     Directory.CreateDirectory(targetDir);
                     ApplyProtectedAcl(targetDir);
 
@@ -499,11 +504,17 @@ namespace MihomoKillSwitchSetup
                         key.SetValue("UninstallString", "\"" + uninstallExe + "\" --uninstall");
                         key.SetValue("NoModify", 1, RegistryValueKind.DWord);
                         key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                        if (installedFiles.Contains(Program.AppGuardExeName)) key.SetValue("AppGuardService", Program.AppGuardServiceName);
                     }
+                    if (installedFiles.Contains(Program.AppGuardExeName))
+                        Program.RegisterAppGuardService(Path.Combine(targetDir, Program.AppGuardExeName));
+                    // The service locks %ProgramData%\MihomoKillSwitch (owner Administrators, admin-only DACL) when it starts.
                 }
                 catch (Exception installEx)
                 {
                     bool rollbackFilesOk = true;
+                    // Restore the previous service state so protected programs are not left without their proxy.
+                    if (serviceWasStopped) { string so; Program.RunSc("start " + Program.AppGuardServiceName, out so); }
                     if (hadExistingDir && backedUpFiles.Count > 0)
                     {
                         foreach (string nm in backedUpFiles)
@@ -653,6 +664,153 @@ namespace MihomoKillSwitchSetup
             finally { FwpmEngineClose0(eng); }
         }
 
+        internal const string AppGuardServiceName = "MihomoAppGuard";
+        internal const string AppGuardExeName = "MihomoAppGuard.exe";
+        internal static string ScExe { get { return Path.Combine(Environment.SystemDirectory, "sc.exe"); } }
+
+        // Application Protection objects (persistent and session sublayers, and the experimental prototype sublayer).
+        private static readonly Guid[] AppProtectionSublayers = {
+            new Guid("0eab61bb-6874-4726-a348-8c3f7db5b8a7"),
+            new Guid("c51d616a-dcc3-44e0-ae0b-bcf2fe470f54"),
+            new Guid("cb19999a-d0fb-4f5f-be64-481db47f5800")
+        };
+
+        internal static bool ReadAppProtectionObjectsPresent()
+        {
+            IntPtr eng = IntPtr.Zero;
+            uint openResult = FwpmEngineOpen0(null, 10, IntPtr.Zero, IntPtr.Zero, out eng);
+            if (openResult != 0) throw ProtectionStatusUnavailable(openResult);
+            try
+            {
+                foreach (Guid g in AppProtectionSublayers)
+                {
+                    Guid k = g;
+                    IntPtr sub = IntPtr.Zero;
+                    uint result = FwpmSubLayerGetByKey0(eng, ref k, out sub);
+                    if (result == 0 && sub != IntPtr.Zero) { FwpmFreeMemory0(ref sub); return true; }
+                    if (result != 0x80320007) throw ProtectionStatusUnavailable(result);
+                }
+                return false;
+            }
+            finally { FwpmEngineClose0(eng); }
+        }
+
+        internal static int RunSc(string arguments, out string output)
+        {
+            using (Process p = Process.Start(new ProcessStartInfo
+            {
+                FileName = ScExe,
+                Arguments = arguments,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                WindowStyle = ProcessWindowStyle.Hidden
+            }))
+            {
+                output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } return -1; }
+                return p.ExitCode;
+            }
+        }
+
+        private static bool AppGuardServiceOwnedBy(string installDir)
+        {
+            string qc;
+            if (RunSc("qc " + AppGuardServiceName + " 4096", out qc) != 0) return false;
+            return qc.IndexOf(Path.Combine(installDir, AppGuardExeName), StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool WaitForServiceStopped(int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                string q;
+                if (RunSc("query " + AppGuardServiceName, out q) != 0) return true;
+                if (q.IndexOf("STOPPED", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                System.Threading.Thread.Sleep(500);
+            }
+            return false;
+        }
+
+        /// <summary>Stops the product service if it belongs to this install. Rules stay; protected apps fail closed meanwhile.</summary>
+        /// <returns>True when a running service owned by this install was stopped.</returns>
+        internal static bool StopAppGuardService(string installDir)
+        {
+            if (!AppGuardServiceOwnedBy(installDir)) return false;
+            string q;
+            if (RunSc("query " + AppGuardServiceName, out q) == 0 && q.IndexOf("STOPPED", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            string o;
+            RunSc("stop " + AppGuardServiceName, out o);
+            if (!WaitForServiceStopped(30000))
+                throw new InvalidOperationException("Could not stop the " + AppGuardServiceName + " service for the upgrade.");
+            return true;
+        }
+
+        internal static void RegisterAppGuardService(string exePath)
+        {
+            string o;
+            string bin = "binPath= \"\\\"" + exePath + "\\\"\"";
+            bool exists = RunSc("query " + AppGuardServiceName, out o) == 0;
+            if (exists && !AppGuardServiceOwnedBy(Path.GetDirectoryName(exePath)))
+                throw new InvalidOperationException("A " + AppGuardServiceName + " service from another install location exists. Uninstall it first; it was not modified.");
+            int rc = exists
+                ? RunSc("config " + AppGuardServiceName + " " + bin + " start= auto", out o)
+                : RunSc("create " + AppGuardServiceName + " " + bin + " start= auto obj= LocalSystem DisplayName= \"Mihomo Kill Switch Application Protection\"", out o);
+            if (rc != 0) throw new InvalidOperationException("Service registration failed: " + o.Trim());
+            RunSc("description " + AppGuardServiceName + " \"Single writer of Mihomo Kill Switch application rules. Stopping it keeps the rules; disable protection in the tray to remove them.\"", out o);
+            // Restart after a crash; a crash never removes rules.
+            RunSc("failure " + AppGuardServiceName + " reset= 86400 actions= restart/5000/restart/5000/restart/30000", out o);
+            RunSc("failureflag " + AppGuardServiceName + " 1", out o);
+            rc = RunSc("start " + AppGuardServiceName, out o);
+            if (rc != 0 && o.IndexOf("1056", StringComparison.Ordinal) < 0)
+                throw new InvalidOperationException("Service start failed: " + o.Trim());
+        }
+
+        /// <summary>Returns null on success, or a failure line. Only touches the service if it points into installDir.</summary>
+        internal static string RemoveAppGuardService(string installDir)
+        {
+            if (!AppGuardServiceOwnedBy(installDir)) return null;
+            string o;
+            RunSc("stop " + AppGuardServiceName, out o);
+            if (!WaitForServiceStopped(30000)) return "Service: " + AppGuardServiceName + " did not stop";
+            if (RunSc("delete " + AppGuardServiceName, out o) != 0) return "Service: " + AppGuardServiceName + " (" + o.Trim() + ")";
+            return null;
+        }
+
+        /// <summary>Stops session hosts and protected proxy processes whose images live in this install.</summary>
+        internal static void StopProductProcesses(string installDir)
+        {
+            string root = installDir.TrimEnd('\\') + "\\";
+            foreach (Process p in Process.GetProcesses())
+            {
+                using (p)
+                {
+                    string image = null;
+                    try { image = p.MainModule.FileName; } catch { }
+                    if (image == null || !image.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!image.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                    try { p.Kill(); p.WaitForExit(5000); } catch { }
+                }
+            }
+        }
+
+        /// <summary>Removes machine state the service wrote. User-provided protected proxy files are kept.</summary>
+        internal static void RemoveAppGuardMachineState(List<string> failures)
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "MihomoKillSwitch");
+            if (!Directory.Exists(dir)) return;
+            string policy = Path.Combine(dir, "app-policy.json");
+            try { if (File.Exists(policy)) File.Delete(policy); } catch { failures.Add(policy); }
+            foreach (string sub in new[] { "pending", "protected-run" })
+            {
+                string p = Path.Combine(dir, sub);
+                try { if (Directory.Exists(p)) Directory.Delete(p, true); } catch { failures.Add(p); }
+            }
+            try { if (Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir, false); } catch { }
+        }
+
         private static InvalidOperationException ProtectionStatusUnavailable(uint errorCode)
         {
             string message = L10n.IsZh
@@ -765,7 +923,25 @@ namespace MihomoKillSwitchSetup
             }
 
             List<string> failures = new List<string>();
+            bool appRulesPresent;
+            try { appRulesPresent = ReadAppProtectionObjectsPresent(); }
+            catch (InvalidOperationException ex)
+            {
+                MessageBox.Show(ex.Message, L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (appRulesPresent)
+            {
+                MessageBox.Show(L10n.IsZh
+                    ? "应用保护仍处于开启状态，已拒绝卸载，原有规则保留。请先在托盘「应用保护」中关闭，或以管理员身份运行：\n\"" + Path.Combine(installDir, AppGuardExeName) + "\" --emergency-remove\n然后重试卸载。"
+                    : "Application Protection is still enabled, so uninstall stopped and kept its rules. Disable it on the tray's App Protection tab, or run as administrator:\n\"" + Path.Combine(installDir, AppGuardExeName) + "\" --emergency-remove\nThen retry uninstall.",
+                    L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             StopRunningTrayForInstallDir(installDir);
+            string serviceFailure = RemoveAppGuardService(installDir);
+            if (serviceFailure != null) failures.Add(serviceFailure);
+            StopProductProcesses(installDir);
 
             // Only remove ClashKillSwitch-AutoStart if its XML points to this installDir
             try
@@ -839,6 +1015,8 @@ namespace MihomoKillSwitchSetup
                     try { File.Delete(fp); } catch { failures.Add(fp); }
                 }
             }
+
+            RemoveAppGuardMachineState(failures);
 
             if (failures.Count > 0)
             {

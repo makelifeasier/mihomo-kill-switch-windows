@@ -245,7 +245,8 @@ $homePage = [Windows.Forms.TabPage]::new((T '保护' 'Protection'))
 $optionsPage = [Windows.Forms.TabPage]::new((T '防护选项' 'Options'))
 $diagnosticsPage = [Windows.Forms.TabPage]::new((T '诊断' 'Diagnostics'))
 $appearancePage = [Windows.Forms.TabPage]::new((T '界面设置' 'Appearance'))
-foreach ($page in @($homePage, $optionsPage, $diagnosticsPage, $appearancePage)) {
+$appProtectionPage = [Windows.Forms.TabPage]::new((T '应用保护' 'App Protection'))
+foreach ($page in @($homePage, $optionsPage, $appProtectionPage, $diagnosticsPage, $appearancePage)) {
     $page.BackColor = $winBg
     $tabs.TabPages.Add($page)
 }
@@ -1321,6 +1322,11 @@ $restartItem.Add_Click({
         [void][Windows.Forms.MessageBox]::Show((T '请先关闭保护后再重启托盘，避免无保护空窗。' 'Please disable protection before restarting the tray.'), $appName, 'OK', 'Warning')
         return
     }
+    $appExitWarning = if (Get-Command Get-AppProtectionExitWarning -ErrorAction SilentlyContinue) { Get-AppProtectionExitWarning } else { $null }
+    if ($appExitWarning) {
+        [void][Windows.Forms.MessageBox]::Show($appExitWarning + (T ' 请先切换为服务托管再重启托盘。' ' Switch to service hosting before restarting the tray.'), $appName, 'OK', 'Warning')
+        return
+    }
     $sysPsR = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $trayEntry = Join-Path $PSScriptRoot 'TrayEntry.ps1'
     $scriptTarget = if (Test-Path -LiteralPath $trayEntry -PathType Leaf) { $trayEntry } else { Join-Path $PSScriptRoot 'Clash-Kill-Switch.ps1' }
@@ -1338,6 +1344,9 @@ $exitItem.Add_Click({
     if ($state.Session -and [Windows.Forms.MessageBox]::Show(
             (T '退出后将撤销本工具的断线保护。确定退出吗？' 'Exiting will remove kill switch protection. Are you sure?'), $appName, 'YesNo', 'Warning',
             'Button2') -ne 'Yes') { return }
+    $appExitWarning = if (Get-Command Get-AppProtectionExitWarning -ErrorAction SilentlyContinue) { Get-AppProtectionExitWarning } else { $null }
+    if ($appExitWarning -and [Windows.Forms.MessageBox]::Show(
+            $appExitWarning + (T ' 确定退出吗？' ' Exit anyway?'), $appName, 'YesNo', 'Warning', 'Button2') -ne 'Yes') { return }
     $state.Exiting = $true
     $form.Close()
 })
@@ -1459,6 +1468,15 @@ $form.Add_Shown({
     }
 })
 
+$appProtectionScript = Join-Path $PSScriptRoot 'AppProtection.ps1'
+if (Test-Path -LiteralPath $appProtectionScript -PathType Leaf) {
+    . $appProtectionScript
+    Initialize-AppProtection
+} else {
+    # Legacy portable layout without the application protection components: Global Protection only.
+    $tabs.TabPages.Remove($appProtectionPage)
+}
+
 try {
     Update-TrayState
     $trayIcon.Visible = $true
@@ -1473,6 +1491,7 @@ try {
     $form.ResumeLayout($true)
     [Windows.Forms.Application]::Run($form)
 } finally {
+    if (Get-Command Stop-AppProtectionUi -ErrorAction SilentlyContinue) { Stop-AppProtectionUi }
     $autoTaskTimer.Stop()
     $autoTaskTimer.Dispose()
     $ringDismissTimer.Stop()

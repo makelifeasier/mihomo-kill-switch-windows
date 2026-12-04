@@ -1,5 +1,9 @@
 # Application protection experiment
 
+> Superseded by the service implementation in `service/` (see `service/README.md`). The prototype filter key
+> range and sublayer `cb19999a-…5800` are still removed by `MihomoAppGuard.exe --emergency-remove`. The block
+> filters here originally combined PERSISTENT with flag 0x2 (BOOTTIME), which WFP rejects; that is fixed.
+
 This directory contains a guest-only WFP prototype. The release tray and installer do not expose it. It must not be used to protect real accounts or credentials. The filters are persistent and changing them requires an elevated session in a disposable Windows guest with a snapshot and working console.
 
 ## Rule and trust boundaries
