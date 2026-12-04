@@ -708,17 +708,27 @@ namespace MihomoKillSwitchSetup
                 WindowStyle = ProcessWindowStyle.Hidden
             }))
             {
-                output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-                if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } return -1; }
+                var stdout = p.StandardOutput.ReadToEndAsync();
+                var stderr = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(20000))
+                {
+                    try { p.Kill(); } catch (InvalidOperationException) { }
+                    output = "Service control command timed out.";
+                    return -1;
+                }
+                output = stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult();
                 return p.ExitCode;
             }
         }
 
         private static bool AppGuardServiceOwnedBy(string installDir)
         {
-            string qc;
-            if (RunSc("qc " + AppGuardServiceName + " 4096", out qc) != 0) return false;
-            return qc.IndexOf(Path.Combine(installDir, AppGuardExeName), StringComparison.OrdinalIgnoreCase) >= 0;
+            string expected = "\"" + Path.Combine(installDir, AppGuardExeName) + "\"";
+            using (RegistryKey service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services" + AppGuardServiceName))
+            {
+                string image = service == null ? null : service.GetValue("ImagePath") as string;
+                return string.Equals(image, expected, StringComparison.OrdinalIgnoreCase);
+            }
         }
 
         private static bool WaitForServiceStopped(int timeoutMs)
@@ -779,18 +789,17 @@ namespace MihomoKillSwitchSetup
             return null;
         }
 
-        /// <summary>Stops session hosts and protected proxy processes whose images live in this install.</summary>
+        /// <summary>Stops remaining product session hosts; their supervised proxies end with them.</summary>
         internal static void StopProductProcesses(string installDir)
         {
-            string root = installDir.TrimEnd('\\') + "\\";
+            string expected = Path.Combine(installDir, AppGuardExeName);
             foreach (Process p in Process.GetProcesses())
             {
                 using (p)
                 {
                     string image = null;
                     try { image = p.MainModule.FileName; } catch { }
-                    if (image == null || !image.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (!image.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.Equals(image, expected, StringComparison.OrdinalIgnoreCase)) continue;
                     try { p.Kill(); p.WaitForExit(5000); } catch { }
                 }
             }

@@ -868,49 +868,11 @@ function Get-SublayerAuditSummary([switch]$Chinese) {
     }
 }
 
-function Test-AdminOnlyPolicyFile([string]$Path) {
-    $acl = Get-Acl -LiteralPath $Path
-    $trusted = @('S-1-5-18', 'S-1-5-32-544')
-    $ownerSid = try { ([Security.Principal.NTAccount]$acl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value } catch { '' }
-    if ($trusted -notcontains $ownerSid) { return $false }
-    $writeMask = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership'
-    foreach ($ace in $acl.Access) {
-        if ($ace.AccessControlType -ne 'Allow' -or ([int64]$ace.FileSystemRights -band [int64]$writeMask) -eq 0) { continue }
-        $sid = try { $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { '' }
-        if ($trusted -notcontains $sid) { return $false }
-    }
-    return $true
-}
-
-function Get-AppProtectionGlobalAllowance {
-    # When Application Protection is on, its dedicated proxy must also pass Global Protection, but only to its
-    # configured first hops. The application sublayer still blocks every other destination for that image.
-    $path = Join-Path $env:ProgramData 'MihomoKillSwitch\app-policy.json'
-    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
-    # Only a policy file that non-administrators cannot have written may widen the global allow list.
-    if (!(Test-AdminOnlyPolicyFile $path)) { return $null }
-    try { $policy = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
-    if ($policy.Enabled -ne $true -or !$policy.ProtectedProxy) { return $null }
-    $exe = "$($policy.ProtectedProxy.Executable)"
-    $protectedDir = (Join-Path $PSScriptRoot 'protected') + '\'
-    if (!$exe.StartsWith($protectedDir, [StringComparison]::OrdinalIgnoreCase) -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
-    $hopIps = @($policy.ProtectedProxy.FirstHops | ForEach-Object { "$($_.Address)".Trim() } | Where-Object { $_ })
-    if ($hopIps.Count -eq 0) { return $null }
-    return [pscustomobject]@{ Executable = (Get-Item -LiteralPath $exe).FullName; HopIps = $hopIps }
-}
-
 function Start-Protection([bool]$Validation, [hashtable]$Settings = $null, [int]$PreferredSlot = -1) {
     if ($null -eq $Settings) { $Settings = Resolve-EffectiveSettings }
     $adapter = Get-ValidatedTunAdapter
     $executables = Get-DiscoveredProxyExecutables
     $built = New-KillSwitchOptionsFromSettings $Settings ([uint32]$adapter.ifIndex)
-    $appAllowance = Get-AppProtectionGlobalAllowance
-    if ($appAllowance) {
-        $executables = @(@($executables) + $appAllowance.Executable | Select-Object -Unique)
-        if ($built.Options.PinUpstreamIps) {
-            $built.Options.UpstreamIps = [string[]]@(@($built.Options.UpstreamIps) + $appAllowance.HopIps | Select-Object -Unique)
-        }
-    }
     $session = [ClashKillSwitch]::Start(
         [uint32]$adapter.ifIndex,
         [string[]]$executables,

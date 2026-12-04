@@ -206,20 +206,30 @@ namespace MihomoAppGuard
         }
 
         /// <summary>Every TCP listener on the protected port (any address, IPv4 or IPv6) must belong to the proxy image.</summary>
-        public static ListenerResult CheckListener(IList<SocketRow> rows, int port, string proxyImage, Func<int, string> imageOf)
+        public static ListenerResult CheckListener(IList<SocketRow> rows, int port, string proxyImage, Func<int, string> imageOf, int expectedPid = 0)
         {
             int owned = 0, foreign = 0;
             foreach (SocketRow r in rows)
             {
                 if (r.Protocol != SocketProtocol.Tcp || r.State != SocketRow.StateListen || r.LocalPort != port) continue;
                 string image = imageOf(r.Pid);
-                if (image != null && string.Equals(image, proxyImage, StringComparison.OrdinalIgnoreCase)) owned++;
+                if ((expectedPid == 0 || r.Pid == expectedPid) && image != null &&
+                    string.Equals(image, proxyImage, StringComparison.OrdinalIgnoreCase)) owned++;
                 else foreign++;
             }
             if (foreign > 0) return new ListenerResult { Verdict = ListenerVerdict.Foreign, ForeignListenerCount = foreign,
                 Detail = "The protected port has a listener that is not the protected proxy image." };
             if (owned == 0) return new ListenerResult { Verdict = ListenerVerdict.NotListening, Detail = "No listener on the protected port." };
             return new ListenerResult { Verdict = ListenerVerdict.Owned, Detail = "Protected port is owned by the protected proxy image." };
+        }
+
+        public static bool HasProxyConnection(IList<SocketRow> rows, int expectedPid, int proxyPort, IPEndPoint client)
+        {
+            foreach (SocketRow r in rows)
+                if (r.Pid == expectedPid && r.Protocol == SocketProtocol.Tcp && r.State == SocketRow.StateEstablished &&
+                    r.LocalPort == proxyPort && SameAddress(IPAddress.Loopback, r.LocalAddress) &&
+                    r.RemotePort == client.Port && SameAddress(client.Address, r.RemoteAddress)) return true;
+            return false;
         }
 
         /// <summary>

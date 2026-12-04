@@ -61,7 +61,7 @@ namespace MihomoAppGuard
                 return BitConverter.ToString(h.ComputeHash(ip.GetAddressBytes()), 0, 4).Replace("-", "").ToLowerInvariant();
         }
 
-        public EgressResult Check(IList<string> expectedExitIps)
+        public EgressResult Check(IList<string> expectedExitIps, Func<IPEndPoint, bool> acceptPeer = null)
         {
             if (observer == null) return new EgressResult { Verdict = EgressVerdict.NotConfigured, Detail = "No egress observer configured." };
             var clock = Stopwatch.StartNew();
@@ -76,6 +76,9 @@ namespace MihomoAppGuard
                         return Fail(EgressVerdict.Timeout, "Timed out connecting to the protected proxy.");
                     try { client.EndConnect(connect); }
                     catch (SocketException) { return Fail(EgressVerdict.ProxyUnavailable, "The protected proxy is not accepting connections."); }
+
+                    if (acceptPeer != null && !acceptPeer((IPEndPoint)client.Client.LocalEndPoint))
+                        return Fail(EgressVerdict.ProxyUnavailable, "The connected peer is not the supervised protected proxy.");
 
                     NetworkStream raw = client.GetStream();
                     raw.ReadTimeout = timeoutMs;
@@ -340,6 +343,20 @@ namespace MihomoAppGuard
             return null;
         }
 
+        public static string UntrustedExecutor(string path)
+        {
+            var file = new FileInfo(path);
+            foreach (FileSystemAccessRule rule in file.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType == AccessControlType.Allow &&
+                    (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
+                    (rule.FileSystemRights & FileSystemRights.ExecuteFile) != 0 &&
+                    Array.IndexOf(TrustedWriters, rule.IdentityReference.Value) < 0)
+                    return rule.IdentityReference.Value + " can execute " + path;
+            }
+            return null;
+        }
+
         public static string Sha256(string path)
         {
             using (var sha = SHA256.Create())
@@ -500,7 +517,8 @@ namespace MihomoAppGuard
         private void TryStart()
         {
             State = ProxyState.Starting;
-            string why = FileTrust.UntrustedWriter(settings.Executable) ?? FileTrust.UntrustedWriter(settings.Config);
+            string why = FileTrust.UntrustedWriter(settings.Executable) ?? FileTrust.UntrustedWriter(settings.Config) ??
+                FileTrust.UntrustedExecutor(settings.Executable);
             if (why != null) { Unavailable("Protected proxy files are not admin-only: " + why); return; }
             string yaml;
             try { yaml = File.ReadAllText(settings.Config); }
@@ -525,7 +543,7 @@ namespace MihomoAppGuard
                 }
             }
 
-            Directory.CreateDirectory(workDir);
+            FilePolicyStore.LockDirectory(workDir);
             var psi = new ProcessStartInfo {
                 FileName = settings.Executable,
                 Arguments = "-d \"" + workDir + "\" -f \"" + settings.Config + "\"",

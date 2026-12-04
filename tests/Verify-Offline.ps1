@@ -15,9 +15,10 @@ no WFP changes, no service installation, no TUN or network changes. Everything i
   8. Build a payload zip from the release whitelist and build the installer from it.
 #>
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build'))
+param([string]$OutputDirectory)
 
 $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 $root = Split-Path -Parent $PSScriptRoot
 $csc = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -43,8 +44,11 @@ function Invoke-Child([string]$script, [string[]]$arguments) {
     $out = & $ps @all 2>&1
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
+    if ($code -ne 0) {
+        throw "$([IO.Path]::GetFileName($script)) exited with ${code}:`n$($out | Out-String)"
+    }
     $out | Out-String | Write-Output
-    if ($code -ne 0) { throw "$([IO.Path]::GetFileName($script)) exited with $code" }
 }
 
 Step 'Parse PowerShell scripts' {

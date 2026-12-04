@@ -61,6 +61,7 @@ namespace MihomoAppGuard.Tests
                 Run("net: selected socket audit", NetAudit);
                 Run("verify: egress observer outcomes", EgressOutcomes);
                 Run("verify: no direct retry", EgressNoDirectRetry);
+                Run("verify: reject an unattributed peer before writing", EgressRejectPeer);
                 Run("verify: drift and recovery tracking", DriftTracking);
                 Run("verify: protected config lint", ConfigLint);
             }
@@ -225,7 +226,10 @@ namespace MihomoAppGuard.Tests
                 InstallRoot = Install,
                 PathFacts = Facts(),
                 UntrustedWriter = delegate(string p) { return null; },
-                ForeignHostingFilterCount = delegate(Hosting x) { return foreignCount; },
+                UntrustedExecutor = delegate(string p) { return null; },
+                HandoverPlanInstalled = delegate(RulePlan plan, IList<byte[]> ids) {
+                    return foreignCount > 0 && plan.Hosting == Hosting.Session && plan.Identities[0].Path == AppA;
+                },
                 // Never the policy port: a real local proxy might listen there. A closed port keeps tests on loopback fixtures.
                 ObserverFactory = delegate(int port, int timeout, Uri uri) { return new EgressObserver(ClosedPort(), uri, 5000, delegate(Stream s, string host) { return s; }); }
             };
@@ -434,6 +438,10 @@ namespace MihomoAppGuard.Tests
             Equal(SimVerdict.Block, Sim(p, PlanLayer.ConnectV6, Proxy, "2001:db8::10", 8443, Tcp, false, 0), "proxy -> IPv6 hop wrong protocol");
             Equal(SimVerdict.Permit, Sim(p, PlanLayer.RecvAcceptV4, Proxy, "127.0.0.1", 50001, Tcp, true, 0), "proxy accepts loopback clients");
             Equal(SimVerdict.Block, Sim(p, PlanLayer.RecvAcceptV4, Proxy, "192.168.1.10", 50001, Tcp, false, 0), "proxy refuses LAN clients");
+            Equal(SimVerdict.Block, Sim(p, PlanLayer.RecvAcceptV4, Unselected, "127.0.0.1", 50000, Tcp, true, Port), "pre-existing foreign loopback listener is blocked at accept");
+            Equal(SimVerdict.Block, Sim(p, PlanLayer.RecvAcceptV6, 0, "::1", 50000, Tcp, true, Port), "selected image cannot serve the proxy port either");
+            Equal(SimVerdict.Permit, Sim(p, PlanLayer.RecvAcceptV4, Proxy, "127.0.0.1", 50000, Tcp, true, Port), "trusted proxy accepts on the reserved port");
+            Equal(SimVerdict.Block, Sim(p, PlanLayer.RecvAcceptV4, Proxy, "192.168.1.10", 50000, Tcp, false, Port), "reserved port cannot accept external traffic");
             // Listener ownership.
             Equal(SimVerdict.Permit, Sim(p, PlanLayer.ListenV4, Proxy, null, 0, Tcp, false, Port), "proxy may listen");
             Equal(SimVerdict.Permit, Sim(p, PlanLayer.ListenV6, Proxy, null, 0, Tcp, false, Port), "proxy may listen IPv6");
@@ -505,7 +513,7 @@ namespace MihomoAppGuard.Tests
             var reply = e.Handle("apply", ApplyRequest(Policy(AppA, AppB)), true, "test");
             True(!(bool)reply["Ok"], "IPC apply reports failure");
             var status = (Dictionary<string, object>)reply["Status"];
-            True(((string)status["LastError"]).Contains("last effective protection was kept"), "failure is visible in status");
+            True(((string)status["LastError"]).Contains("Apply failed:"), "failure is visible in status");
             Equal("Active", (string)status["RulesState"], "status reports the last effective rules as active");
             Equal(1, ((object[])status["Identities"]).Length - 1, "effective policy still has one selected app");
         }
@@ -626,6 +634,9 @@ namespace MihomoAppGuard.Tests
             True(ex.InstalledKeys.Count > 0, "persistent rules kept");
             var e2 = Engine(Hosting.Persistent, ex, store, new FakeSockets(), 28);
             e2.Start(false);
+            var other = Policy(AppB); other.ServiceHosting = false;
+            Throws<PolicyException>(() => e2.Apply(other), "a different session policy cannot replace persistent rules");
+            True(ex.InstalledKeys.Count > 0, "persistent rules kept for mismatched handover");
             e2.Apply(off);
             Equal(0, ex.InstalledKeys.Count, "persistent rules removed after session rules exist");
             var s = e2.BuildStatus();
@@ -677,6 +688,11 @@ namespace MihomoAppGuard.Tests
             var e3 = new AppGuardEngine(Hosting.Persistent, ex, new MemoryStore(), new FakeSockets(), new ProxySupervisor(new FakeSockets(), tempRoot), opts3);
             e3.Start(false);
             Throws<PolicyException>(() => e3.Apply(Policy(AppA)), "user-writable proxy files are refused");
+            var opts4 = new EngineOptions { InstallRoot = Install, PathFacts = Facts(),
+                UntrustedWriter = delegate(string path) { return null; },
+                UntrustedExecutor = delegate(string path) { return "local users can run the dedicated core"; } };
+            var e4 = new AppGuardEngine(Hosting.Persistent, ex, new MemoryStore(), new FakeSockets(), new ProxySupervisor(new FakeSockets(), tempRoot), opts4);
+            Throws<PolicyException>(() => e4.Apply(Policy(AppA)), "a standard user must not be able to start the allowed image");
             Equal(0, ex.ReplaceCount, "no rules written for refused proxies");
         }
 
@@ -907,6 +923,7 @@ namespace MihomoAppGuard.Tests
             Func<int, string> img = delegate(int pid) { string s; return images.TryGetValue(pid, out s) ? s : null; };
             var rows = new List<SocketRow> { Row(SocketProtocol.Tcp, SocketRow.StateListen, "127.0.0.1", 17890, "0.0.0.0", 0, 10) };
             Equal(ListenerVerdict.Owned, SocketClassifier.CheckListener(rows, 17890, ProxyExe, img).Verdict, "owned");
+            Equal(ListenerVerdict.Foreign, SocketClassifier.CheckListener(rows, 17890, ProxyExe, img, 99999).Verdict, "same image with different PID is not supervised");
             rows.Add(Row(SocketProtocol.Tcp, SocketRow.StateListen, "::", 17890, "::", 0, 11));
             Equal(ListenerVerdict.Foreign, SocketClassifier.CheckListener(rows, 17890, ProxyExe, img).Verdict, "foreign IPv6 wildcard listener");
             var exited = new List<SocketRow> { Row(SocketProtocol.Tcp, SocketRow.StateListen, "127.0.0.1", 17890, "0.0.0.0", 0, 99) };
@@ -1071,6 +1088,29 @@ namespace MihomoAppGuard.Tests
             var closed = new EgressObserver(closedPort, new Uri("https://observer.invalid/ip"), 5000, delegate(Stream s, string h) { return s; });
             Equal(EgressVerdict.ProxyUnavailable, closed.Check(expected).Verdict, "proxy exited or port free");
             Equal(EgressVerdict.NotConfigured, new EgressObserver(closedPort, null, 1000, null).Check(expected).Verdict, "no observer");
+        }
+
+        private static void EgressRejectPeer()
+        {
+            using (var fx = new FixtureProxy())
+            {
+                var observer = new EgressObserver(fx.Port, new Uri("https://observer.invalid/ip"), 3000, (stream, host) => stream);
+                bool checkedPeer = false;
+                EgressResult result = observer.Check(new List<string>(), client =>
+                {
+                    checkedPeer = true;
+                    var rows = new List<SocketRow> {
+                        Row(SocketProtocol.Tcp, SocketRow.StateEstablished, "127.0.0.1", fx.Port, "127.0.0.1", client.Port, 88)
+                    };
+                    True(SocketClassifier.HasProxyConnection(rows, 88, fx.Port, client), "matching PID and socket tuple");
+                    True(!SocketClassifier.HasProxyConnection(rows, 89, fx.Port, client), "same tuple with wrong PID is rejected");
+                    return false;
+                });
+                Equal(EgressVerdict.ProxyUnavailable, result.Verdict, "untrusted listener outcome");
+                True(checkedPeer, "checked the connected peer");
+                True(SpinWait.SpinUntil(() => fx.LastConnectLine != null, 3000), "fixture sees closed connection");
+                Equal("", fx.LastConnectLine, "no CONNECT bytes reached the rejected peer");
+            }
         }
 
         private static void EgressNoDirectRetry()

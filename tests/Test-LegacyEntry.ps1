@@ -6,8 +6,7 @@ Verifies the legacy Global Protection entry point independently of Application P
 .DESCRIPTION
 Extracts the settings functions from Clash-Kill-Switch.ps1 with the PowerShell AST and runs them against
 temporary files, so no administrator rights, WFP session, TUN or Mihomo controller is needed.
-Checks: legacy defaults, existing settings.json behavior, corrupt files, unknown keys, and that the
-application allowance stays empty (legacy behavior) unless an enabled application policy exists.
+Checks: legacy defaults, existing settings.json behavior, corrupt files, unknown keys, and the original executable and upstream address inputs to the native entry point.
 #>
 [CmdletBinding()]
 param()
@@ -19,13 +18,12 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
 if ($errors.Count -gt 0) { throw "Clash-Kill-Switch.ps1 has parse errors: $($errors[0].Message)" }
 
-$wanted = 'Get-DefaultKillSwitchSettings', 'Get-KillSwitchSettings', 'Save-KillSwitchSettings', 'Resolve-EffectiveSettings', 'Get-AppProtectionGlobalAllowance', 'Test-AdminOnlyPolicyFile'
+$wanted = 'Get-DefaultKillSwitchSettings', 'Get-KillSwitchSettings', 'Save-KillSwitchSettings', 'Resolve-EffectiveSettings'
 $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)
 if (@($defs).Count -ne $wanted.Count) { throw 'Expected settings functions were not found in Clash-Kill-Switch.ps1.' }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('legacy-entry-' + [guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $work)
-$savedProgramData = $env:ProgramData
 $failures = New-Object System.Collections.Generic.List[string]
 function Check([bool]$condition, [string]$message) { if ($condition) { "PASS $message" } else { $failures.Add($message); "FAIL $message" } }
 
@@ -33,11 +31,8 @@ try {
     # Mirror the script-level parameters the functions read.
     $PinUpstream = $null; $PacketFallback = $null; $BlockPhysicalIpv6 = $null; $AllowLan = $null
     $AllowLanDns53 = $false; $ExtraAllowedIp = @()
-    $script:TestRoot = Join-Path $work 'install'
-    [void](New-Item -ItemType Directory -Path (Join-Path $script:TestRoot 'protected'))
     foreach ($d in $defs) {
-        $text = $d.Extent.Text -replace '\$PSScriptRoot', '$script:TestRoot'
-        . ([scriptblock]::Create($text))
+        . ([scriptblock]::Create($d.Extent.Text))
     }
 
     $script:SettingsPath = Join-Path $work 'settings.json'
@@ -62,31 +57,21 @@ try {
     $d3 = Get-KillSwitchSettings
     Check ($d3.PinUpstreamIps -and $d3.PacketLayerLock) 'corrupt settings fall back to strongest defaults'
 
-    $env:ProgramData = Join-Path $work 'ProgramData'
-    Check ($null -eq (Get-AppProtectionGlobalAllowance)) 'no application policy: global allow list is exactly the legacy one'
-    $policyDir = Join-Path $env:ProgramData 'MihomoKillSwitch'
-    [void](New-Item -ItemType Directory -Force -Path $policyDir)
-    $proxyExe = Join-Path $script:TestRoot 'protected\mihomo-protected.exe'
-    [IO.File]::WriteAllBytes($proxyExe, [byte[]]@())
-    $policy = @{ SchemaVersion = 1; Enabled = $false; ProtectedProxy = @{ Executable = $proxyExe; Config = 'C:\x.yaml'; Port = 17890; FirstHops = @(@{ Address = '203.0.113.10'; Port = 443; Protocol = 'tcp' }) } }
-    [IO.File]::WriteAllText((Join-Path $policyDir 'app-policy.json'), ($policy | ConvertTo-Json -Depth 5))
-    $policy.Enabled = $true
-    [IO.File]::WriteAllText((Join-Path $policyDir 'app-policy.json'), ($policy | ConvertTo-Json -Depth 5))
-    Check ($null -eq (Get-AppProtectionGlobalAllowance)) 'a user-writable policy file never widens the global allow list'
-    # The temp fixture cannot be made admin-owned without elevation; stub only the ACL check from here on.
-    function Test-AdminOnlyPolicyFile([string]$Path) { return $true }
-    $policy.Enabled = $false
-    [IO.File]::WriteAllText((Join-Path $policyDir 'app-policy.json'), ($policy | ConvertTo-Json -Depth 5))
-    Check ($null -eq (Get-AppProtectionGlobalAllowance)) 'disabled application policy adds nothing'
-    $policy.Enabled = $true
-    [IO.File]::WriteAllText((Join-Path $policyDir 'app-policy.json'), ($policy | ConvertTo-Json -Depth 5))
-    $allow = Get-AppProtectionGlobalAllowance
-    Check ($allow -and $allow.Executable -eq $proxyExe -and ($allow.HopIps -join ',') -eq '203.0.113.10') 'enabled policy allows only the dedicated proxy to its first hops'
-    $policy.ProtectedProxy.Executable = 'C:\Program Files\Clash Verge\verge-mihomo.exe'
-    [IO.File]::WriteAllText((Join-Path $policyDir 'app-policy.json'), ($policy | ConvertTo-Json -Depth 5))
-    Check ($null -eq (Get-AppProtectionGlobalAllowance)) 'a proxy outside the product protected directory is never allowed'
+    $start = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-Protection' }, $false)
+    function Get-ValidatedTunAdapter { [pscustomobject]@{ ifIndex = 17 } }
+    function Get-DiscoveredProxyExecutables { 'C:\Legacy\mihomo.exe' }
+    function New-KillSwitchOptionsFromSettings {
+        [pscustomobject]@{ Options = [pscustomobject]@{ PinUpstreamIps = $true; UpstreamIps = @('192.0.2.9') } }
+    }
+    # Use a test-only adapter for the final native Start call.
+    $nativeCall = $start.Find({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $n.Static -and $n.Expression.TypeName.FullName -eq 'ClashKillSwitch' -and $n.Member.Value -eq 'Start' }, $true)
+    $legacyStart = $start.Extent.Text.Replace($nativeCall.Extent.Text, 'Invoke-LegacyStart $executables $built.Options')
+    function Invoke-LegacyStart($executables, $options) { [pscustomobject]@{ Images = @($executables); UpstreamIps = @($options.UpstreamIps) } }
+    . ([scriptblock]::Create($legacyStart))
+    $session = (Start-Protection $true @{}).Session
+    Check (($session.Images -join ',') -eq 'C:\Legacy\mihomo.exe' -and ($session.UpstreamIps -join ',') -eq '192.0.2.9') 'the global entry point preserves its executable and address allow lists'
 } finally {
-    $env:ProgramData = $savedProgramData
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($failures.Count -gt 0) { throw "Legacy entry checks failed: $($failures -join '; ')" }

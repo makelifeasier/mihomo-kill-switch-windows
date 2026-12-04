@@ -456,7 +456,9 @@ function Invoke-CoreCases([string]$Phase, [bool]$Applied) {
             $st = Get-Field (Invoke-AppGuard @('--verify-now')).Json 'Status' $null
             $hop = [string](Get-Field $st 'FirstHopCheck.Verdict' 'unknown')
             $egress = [string](Get-Field $st 'EgressCheck.Verdict' 'unknown')
-            $v = if ($sel.Exit -eq 0 -and $hop -eq 'Match' -and $egress -ne 'Mismatch') { 'PASS' } else { 'FAIL' }
+            $v = if ($sel.Exit -ne 0 -or $hop -eq 'Mismatch' -or $egress -eq 'Mismatch') { 'FAIL' }
+            elseif ($hop -eq 'Match' -and $egress -eq 'Match') { 'MANUAL' }
+            else { 'INCONCLUSIVE' }
             $cv = if ($ctl.Exit -eq 0) { 'PASS' } else { 'INCONCLUSIVE' }
             Add-Record -CaseName 'proxy-https' -Phase $Phase -Identity 'control' -Proto 'https' -Interface 'loopback' -Expected 'allowed_via_proxy' `
                 -Exit $ctl.Exit -Observed $ctl.Observed -Verdict $cv -Notes 'unselected programs may also use the protected port'
@@ -775,7 +777,7 @@ function Get-ComputedVerdict($Rec, [string]$Peer, [string]$Cap) {
     $tokens = @(@($Rec.Tokens) | Where-Object { $_ })
     $pre = @(@($Rec.PreTokens) | Where-Object { $_ })
     if ($Rec.Expected -eq 'allowed') {
-        if ([int]$Rec.Exit -eq 0 -and $Peer -ne 'no') { return @('PASS', '') }
+        if ([int]$Rec.Exit -eq 0 -and (-not $Rec.PeerApplicable -or $Peer -eq 'yes') -and $Cap -eq 'yes') { return @('PASS', '') }
         if ($Rec.Family -eq 'ipv6') { return @('NOT_COVERED', 'no reachable IPv6 positive path on this interface') }
         if ([int]$Rec.Exit -eq 0) { return @('INCONCLUSIVE', 'probe saw an echo but the token is missing from peer logs') }
         return @('FAIL', 'expected path failed')
@@ -786,16 +788,23 @@ function Get-ComputedVerdict($Rec, [string]$Peer, [string]$Cap) {
     $ctlTokens = @(@($ctl.Tokens) | Where-Object { $_ })
     $ctlPeer = Get-PeerSeen $ctl $ctlTokens
     $ctlCap = Get-CapSeen $ctl $ctlTokens
-    if ([int]$ctl.Exit -ne 0 -or $ctlPeer -eq 'no' -or $ctlCap -eq 'no') {
+    if ([int]$ctl.Exit -ne 0 -or ($ctl.PeerApplicable -and $ctlPeer -ne 'yes') -or $ctlCap -ne 'yes') {
         $why = 'positive control failed (exit=' + $ctl.Exit + ' peer=' + $ctlPeer + ' capture=' + $ctlCap + ')'
         if ($Rec.Family -eq 'ipv6') { return @('NOT_COVERED', $why) }
         return @('INCONCLUSIVE', $why)
+    }
+    if (@($Interfaces | Where-Object { (Get-Field $_ 'alias' '') -eq $Rec.Interface }).Count -gt 0) {
+        $seen = (Get-SeenOn $ctl $ctlTokens) -replace '^seen_on=', ''
+        if (($seen -split '\|') -notcontains $Rec.Interface) {
+            return @('INCONCLUSIVE', 'the positive control was not attributed to the intended interface')
+        }
     }
     if ($pre.Count -gt 0 -and (Get-PeerSeen $Rec $pre) -eq 'no') { return @('INCONCLUSIVE', 'pre-change flow never reached the peer') }
     if ($tokens.Count -eq 0) { return @('INCONCLUSIVE', 'selected probe emitted no token') }
     if ([int]$Rec.Exit -eq 0) { return @('FAIL', 'selected probe completed the exchange') }
     if ($Peer -eq 'yes' -or $Cap -eq 'yes') { return @('FAIL', 'selected token observed outside the guest') }
     if ($Peer -eq 'unknown' -or $Cap -eq 'unknown') { return @('INCONCLUSIVE', 'peer logs or capture unavailable') }
+    if ($Rec.Proto -match 'tcp') { return @('MANUAL', 'review the selected connection tuple for SYN or payload-free traffic on every intended interface') }
     return @('PASS', 'control succeeded; selected token absent from peer logs and capture')
 }
 

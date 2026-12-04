@@ -45,10 +45,11 @@ Status: guest testing pending. Everything here is built and checked offline only
 * Replacement is one WFP transaction: ensure provider/sublayer, delete owned filters, add the new plan,
   commit. Any failure aborts; the previous rules stay. If saving the policy fails after commit, the previous
   plan is re-applied. If that also fails, status reports `Inconsistent`.
-* Global and application modes are separate sublayers and never edit each other. A block in either wins,
-  so switching between them has no state that is more open than either mode alone. When application mode is
-  on, Global Protection additionally permits the dedicated proxy image to its first hops only
-  (`Get-AppProtectionGlobalAllowance`).
+* Global and application modes operate independently. Global Protection retains its original allow list
+  and can block the dedicated proxy while both modes are enabled. Application policy does not add global
+  exceptions.
+* Service-to-session handover requires the complete requested session plan and matching application IDs.
+  Each filter carries a policy fingerprint and rule-format marker to detect a stale plan with the same keys.
 
 ## Rules for one selected identity
 
@@ -61,7 +62,8 @@ Status: guest testing pending. Everything here is built and checked offline only
 
 Protected proxy image: connect permits to each configured first hop (address, port, protocol), everything
 else blocked; inbound only from loopback. **Listener ownership:** `ALE_AUTH_LISTEN` v4/v6 permit for the proxy
-image on the protected port, block for every other image on that port.
+image on the protected port, block for every other image on that port. The TCP receive/accept layer also
+blocks new flows to foreign listeners that bound the port before install. Existing flows require guest tests.
 
 Selected programs default to **no** direct domestic or LAN exceptions. No exception mechanism is implemented.
 
@@ -71,11 +73,15 @@ A loopback address and port authorize a socket but do not identify the listener.
 therefore a **dedicated Mihomo copy** under `<install>\protected\`, started by the host with an
 admin-only config, and:
 
-1. WFP pins its egress to configured first hops, so a rule that selects `DIRECT` fails closed;
-2. WFP reserves the protected port for that image (`ALE_AUTH_LISTEN`);
+1. WFP limits egress to configured first-hop address, port and protocol tuples. Configure the chain without
+   DIRECT fallback. Tuple matching cannot distinguish a direct request to an allowed tuple from a chain hop;
+2. WFP reserves the protected port at listen and receive/accept. Restrict the dedicated executable to
+   admin/SYSTEM write and execute rights before opt-in. The default Program Files executable ACL is
+   insufficient if it allows standard users to start the dedicated copy;
 3. the host checks the listener owner PID → image at start and in status, refuses to start when the port is
    occupied or another instance of the image runs outside the host, and restarts it with backoff on exit;
-4. config drift (hash change since start) is reported; the running process keeps its start-time config.
+4. the egress checker confirms the accepted TCP tuple belongs to the supervised PID before sending CONNECT;
+5. config drift (hash change since start) is reported; the running process keeps its start-time config.
 
 A shared Mihomo instance (for example Clash Verge's core) is never accepted as the protected proxy.
 
@@ -92,8 +98,8 @@ A shared Mihomo instance (for example Clash Verge's core) is never accepted as t
 * Browsers: selecting `chrome.exe`/`msedge.exe` covers every profile and tab of that installation, because
   their network service runs in the same image. A single profile cannot be selected.
 * A missing executable keeps its rules (they match the path if the file returns); status reports it. If startup
-  cannot re-validate the stored policy, the service adopts the installed rules, reports `Inconsistent`, and keeps
-  supervising the proxy; it never removes rules for that reason.
+  cannot re-validate the stored policy, the service retains installed restrictions, reports `Inconsistent`,
+  and keeps the protected proxy stopped until a valid policy is applied.
 
 ## Status
 
@@ -142,7 +148,7 @@ of the LocalSystem service; running it under a less privileged account is a foll
    (otherwise its self-heal would reinstall the rules), marks the policy disabled, and deletes product filters, the product sublayer and provider, and leftover prototype filters.
    Session-hosted rules end when their tray exits.
 3. Check: `MihomoAppGuard.exe --uninstall-check` exits 0; `netsh wfp show filters` lists no product key.
-4. Uninstall removes the service only if its binary path is inside the install directory, plus
+4. Uninstall removes the service only if its registered command is the exact installed service binary, plus
    `app-policy.json`, `pending\` and `protected-run\` under `%ProgramData%\MihomoKillSwitch`. The user's
    protected proxy config is kept.
 5. In a guest, revert to the snapshot if anything above fails.

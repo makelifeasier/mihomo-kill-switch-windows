@@ -146,9 +146,9 @@ namespace MihomoAppGuard
                     App(id), Loop(), Addr(PlanField.RemoteAddressV4, loopback4), Num(PlanField.Protocol, TcpProtocol), Num(PlanField.RemotePort, port));
                 Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Block, 1, tag + " block IPv4 connect", App(id));
                 Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV6, PlanAction.Block, 1, tag + " block IPv6 connect", App(id));
-                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Permit, 15, tag + " accept loopback IPv4", App(id), Loop());
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Permit, 13, tag + " accept loopback IPv4", App(id), Loop());
                 Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Block, 1, tag + " block IPv4 accept", App(id));
-                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Permit, 15, tag + " accept loopback IPv6", App(id), Loop());
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Permit, 13, tag + " accept loopback IPv6", App(id), Loop());
                 Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Block, 1, tag + " block IPv6 accept", App(id));
             }
 
@@ -177,6 +177,12 @@ namespace MihomoAppGuard
             Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 1, PlanLayer.ListenV4, PlanAction.Block, 14, "protected port listener (others)", Num(PlanField.LocalPort, port));
             Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 2, PlanLayer.ListenV6, PlanAction.Permit, 15, "protected port listener IPv6 (owner)", App(proxyId), Num(PlanField.LocalPort, port));
             Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 3, PlanLayer.ListenV6, PlanAction.Block, 14, "protected port listener IPv6 (others)", Num(PlanField.LocalPort, port));
+            // A listen filter does not cover a socket that started listening before this plan.
+            // At the receive-accept layer, the proxy's loopback permit (15) is the only exception.
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 4, PlanLayer.RecvAcceptV4, PlanAction.Block, 14,
+                "protected port accept IPv4 (others)", Num(PlanField.LocalPort, port), Num(PlanField.Protocol, TcpProtocol));
+            Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 5, PlanLayer.RecvAcceptV6, PlanAction.Block, 14,
+                "protected port accept IPv6 (others)", Num(PlanField.LocalPort, port), Num(PlanField.Protocol, TcpProtocol));
             return plan;
         }
 
@@ -211,7 +217,7 @@ namespace MihomoAppGuard
                 if (!keys.Add(f.Key)) throw new InvalidOperationException("Duplicate filter key " + f.Key);
                 if (!ProductKeys.IsProductFilterKey(f.Key)) throw new InvalidOperationException("Filter key outside product namespace: " + f.Name);
                 if (f.Weight > 15) throw new InvalidOperationException("Weight out of range: " + f.Name);
-                bool hasApp = false, hasLocalPort = false;
+                bool hasApp = false, hasProtectedPort = false, hasTcp = false;
                 foreach (PlanCondition c in f.Conditions)
                 {
                     if (c.Field == PlanField.AppId)
@@ -219,15 +225,17 @@ namespace MihomoAppGuard
                         if (c.IdentitySlot < 0 || c.IdentitySlot >= plan.Identities.Count) throw new InvalidOperationException("Bad identity slot: " + f.Name);
                         hasApp = true;
                     }
-                    if (c.Field == PlanField.LocalPort) hasLocalPort = true;
+                    if (c.Field == PlanField.LocalPort && c.Number == plan.ProxyPort) hasProtectedPort = true;
+                    if (c.Field == PlanField.Protocol && c.Number == TcpProtocol) hasTcp = true;
                     if (c.Field == PlanField.RemoteAddressV4 && (IsV6Layer(f.Layer) || c.Address == null || c.Address.Length != 4))
                         throw new InvalidOperationException("IPv4 address on wrong layer: " + f.Name);
                     if (c.Field == PlanField.RemoteAddressV6 && (!IsV6Layer(f.Layer) || c.Address == null || c.Address.Length != 16))
                         throw new InvalidOperationException("IPv6 address on wrong layer: " + f.Name);
                 }
                 bool listen = f.Layer == PlanLayer.ListenV4 || f.Layer == PlanLayer.ListenV6;
-                // Every filter is scoped to a selected identity, except the listen reservation, which is scoped to one port.
-                if (!hasApp && !(listen && hasLocalPort)) throw new InvalidOperationException("Unscoped filter: " + f.Name);
+                bool accept = f.Layer == PlanLayer.RecvAcceptV4 || f.Layer == PlanLayer.RecvAcceptV6;
+                if (!hasApp && !(hasProtectedPort && (listen || (accept && hasTcp))))
+                    throw new InvalidOperationException("Unscoped filter: " + f.Name);
                 if (f.Action == PlanAction.Permit && !hasApp) throw new InvalidOperationException("Permit without identity: " + f.Name);
             }
         }

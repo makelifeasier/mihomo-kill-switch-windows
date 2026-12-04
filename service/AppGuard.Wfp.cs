@@ -2,6 +2,7 @@
 // Global protection (KillSwitch.cs) owns separate sublayers and is never modified here.
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Runtime.InteropServices;
 
 namespace MihomoAppGuard
@@ -16,7 +17,7 @@ namespace MihomoAppGuard
         // AppId blobs read back from installed filters, by identity slot.
         public Dictionary<int, byte[]> InstalledAppIds = new Dictionary<int, byte[]>();
 
-        public bool Complete { get { return SublayerPresent && MissingKeys.Count == 0 && UnexpectedKeys.Count == 0; } }
+        public bool Complete { get { return ProviderPresent && SublayerPresent && MissingKeys.Count == 0 && UnexpectedKeys.Count == 0; } }
         public bool Empty { get { return !SublayerPresent && !ProviderPresent && PresentKeys.Count == 0 && UnexpectedKeys.Count == 0; } }
     }
 
@@ -47,6 +48,7 @@ namespace MihomoAppGuard
         private const uint SublayerNotFound = 0x80320007;
         private const uint AlreadyExists = 0x80320009;
         private const uint PersistentFlag = 1;    // FWPM_PROVIDER/SUBLAYER/FILTER_FLAG_PERSISTENT
+        private const uint ClearActionRight = 0x8;
         private const uint SessionDynamic = 1;    // FWPM_SESSION_FLAG_DYNAMIC
         private const uint ActionBlock = 0x1001;
         private const uint ActionPermit = 0x1002;
@@ -286,7 +288,13 @@ namespace MihomoAppGuard
                     EnsureProvider(engine);
                     EnsureSublayer(engine, providerKeyPtr);
                     foreach (Guid key in EnumerateOwnedFilterKeys(engine)) DeleteFilter(engine, key);
-                    foreach (PlanFilter f in plan.Filters) AddFilter(engine, plan, f, identityAppIds, providerKeyPtr, native);
+                    // Stable keys alone cannot detect a previous policy with the same number of rules.
+                    byte[] marker = PolicyMarker(plan);
+                    IntPtr markerPtr = Marshal.AllocHGlobal(marker.Length);
+                    native.Add(markerPtr);
+                    Marshal.Copy(marker, 0, markerPtr, marker.Length);
+                    var providerData = new ByteBlob { Size = (uint)marker.Length, Data = markerPtr };
+                    foreach (PlanFilter f in plan.Filters) AddFilter(engine, plan, f, identityAppIds, providerKeyPtr, providerData, native);
                     Check(FwpmTransactionCommit0(engine), "Commit application policy");
                     committed = true;
                 }
@@ -405,23 +413,30 @@ namespace MihomoAppGuard
                 state.ProviderPresent = ProviderExists(engine, ProviderKey);
                 // A filter BFE reports as disabled is not enforcing anything; count it as missing so self-heal re-adds it.
                 var present = new HashSet<Guid>(EnumerateOwnedFilterKeys(engine, true));
+                byte[] marker = expected != null ? PolicyMarker(expected) : null;
                 var expectedKeys = new HashSet<Guid>();
                 if (expected != null)
                 {
                     foreach (PlanFilter f in expected.Filters)
                     {
                         expectedKeys.Add(f.Key);
-                        if (present.Contains(f.Key))
+                        byte[] appId;
+                        if (!present.Contains(f.Key) || !ReadInstalledFilter(engine, f.Key, marker, out appId))
                         {
-                            state.PresentKeys.Add(f.Key);
-                            foreach (PlanCondition c in f.Conditions)
-                                if (c.Field == PlanField.AppId && !state.InstalledAppIds.ContainsKey(c.IdentitySlot))
-                                {
-                                    byte[] blob = ReadInstalledAppId(engine, f.Key);
-                                    if (blob != null) state.InstalledAppIds[c.IdentitySlot] = blob;
-                                }
+                            state.MissingKeys.Add(f.Key);
+                            continue;
                         }
-                        else state.MissingKeys.Add(f.Key);
+
+                        state.PresentKeys.Add(f.Key);
+                        foreach (PlanCondition c in f.Conditions)
+                        {
+                            if (c.Field != PlanField.AppId) continue;
+                            byte[] known;
+                            if (appId == null || (state.InstalledAppIds.TryGetValue(c.IdentitySlot, out known) &&
+                                !System.Linq.Enumerable.SequenceEqual(known, appId)))
+                                state.MissingKeys.Add(f.Key);
+                            else state.InstalledAppIds[c.IdentitySlot] = appId;
+                        }
                     }
                 }
                 foreach (Guid k in present) if (!expectedKeys.Contains(k)) state.UnexpectedKeys.Add(k);
@@ -429,22 +444,33 @@ namespace MihomoAppGuard
             });
         }
 
-        private static byte[] ReadInstalledAppId(IntPtr engine, Guid key)
+        private static byte[] PolicyMarker(RulePlan plan)
         {
+            // Increment the rule format when the meaning of a plan changes without a policy schema change.
+            return Encoding.ASCII.GetBytes("MihomoAppGuard/rules-2:" + plan.PolicyFingerprint);
+        }
+
+        private static bool ReadInstalledFilter(IntPtr engine, Guid key, byte[] marker, out byte[] appId)
+        {
+            appId = null;
             IntPtr filterPtr;
             uint r = FwpmFilterGetByKey0(engine, ref key, out filterPtr);
-            if (r == FilterNotFound) return null;
+            if (r == FilterNotFound) return false;
             Check(r, "Read application filter");
             try
             {
                 var filter = (Filter)Marshal.PtrToStructure(filterPtr, typeof(Filter));
+                if (filter.ProviderData.Size != marker.Length || filter.ProviderData.Data == IntPtr.Zero) return false;
+                for (int i = 0; i < marker.Length; i++)
+                    if (Marshal.ReadByte(filter.ProviderData.Data, i) != marker[i]) return false;
                 int size = Marshal.SizeOf(typeof(Condition));
                 for (int i = 0; i < filter.ConditionCount; i++)
                 {
                     var c = (Condition)Marshal.PtrToStructure(IntPtr.Add(filter.Conditions, i * size), typeof(Condition));
-                    if (c.Field == FieldAppId && c.Value.Type == TypeByteBlob && c.Value.Data != IntPtr.Zero) return ReadBlob(c.Value.Data);
+                    if (c.Field == FieldAppId && c.Value.Type == TypeByteBlob && c.Value.Data != IntPtr.Zero)
+                        appId = ReadBlob(c.Value.Data);
                 }
-                return null;
+                return true;
             }
             finally { FwpmFreeMemory0(ref filterPtr); }
         }
@@ -554,7 +580,7 @@ namespace MihomoAppGuard
             Check(FwpmSubLayerAdd0(engine, ref sublayer, IntPtr.Zero), "Add application sublayer");
         }
 
-        private void AddFilter(IntPtr engine, RulePlan plan, PlanFilter f, IList<byte[]> appIds, IntPtr providerKeyPtr, List<IntPtr> native)
+        private void AddFilter(IntPtr engine, RulePlan plan, PlanFilter f, IList<byte[]> appIds, IntPtr providerKeyPtr, ByteBlob providerData, List<IntPtr> native)
         {
             var conditions = new Condition[f.Conditions.Count];
             for (int i = 0; i < conditions.Length; i++) conditions[i] = ToNative(f.Conditions[i], appIds, native);
@@ -565,8 +591,10 @@ namespace MihomoAppGuard
             var filter = new Filter {
                 Key = f.Key,
                 Display = new DisplayData { Name = f.Name },
-                Flags = hosting == Hosting.Persistent ? PersistentFlag : 0,
+                Flags = (hosting == Hosting.Persistent ? PersistentFlag : 0) |
+                    (f.Action == PlanAction.Block ? ClearActionRight : 0),
                 ProviderKey = providerKeyPtr,
+                ProviderData = providerData,
                 Layer = LayerKey(f.Layer),
                 Sublayer = plan.SublayerKey,
                 Weight = new Value { Type = TypeUint8, Data = new IntPtr(f.Weight) },

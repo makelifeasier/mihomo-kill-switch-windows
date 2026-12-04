@@ -411,12 +411,11 @@ function Complete-AppApply($r) {
     if ($r.ExitCode -eq 0) {
         $msg = T '应用保护设置已生效。' 'Application Protection settings applied.'
         if ($null -ne $state.Session) {
-            # Global Protection computes its allowance for the dedicated proxy when it starts.
-            $msg += T ' 全局保护正在运行：请点「刷新节点」使其放行专用代理的首跳，否则受保护程序会保持断开。' ' Global Protection is on: click Refresh so it admits the dedicated proxy to its first hops; until then protected programs stay disconnected.'
+            $msg += T ' 全局规则继续生效；如其阻止专用代理连接，受保护程序将离线。' ' Global rules still apply. If they block the dedicated proxy, protected programs remain offline.'
         }
         Show-ActionStage $msg
     }
-    else { Show-ActionStage ((T '更改未生效，已保留上次生效的保护：' 'Change not applied; the last effective protection was kept: ') + ("$($reply.Error) $($r.Error)".Trim())) }
+    else { Show-ActionStage ((T '应用未完成，请刷新并检查实际规则状态：' 'Apply did not complete. Refresh and check the effective rule status: ') + ("$($reply.Error) $($r.Error)".Trim())) }
     $appStatusText.Text = Format-AppStatus $reply "$($r.Error)"
 }
 

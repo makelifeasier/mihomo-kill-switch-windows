@@ -5,9 +5,10 @@ Compiles and runs the offline MihomoAppGuard tests. Opens no WFP session and ins
 Named pipes and sockets are loopback-only test fixtures that the tests create and close themselves.
 #>
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build'))
+param([string]$OutputDirectory)
 
 $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 $root = Split-Path -Parent $PSScriptRoot
 $csc = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 [void](New-Item -ItemType Directory -Force -Path $OutputDirectory)
@@ -19,9 +20,11 @@ $cscArgs = @('/nologo', '/target:exe', '/platform:anycpu', '/warn:4', "/out:$exe
 $ErrorActionPreference = 'Continue'   # native stderr is data, not a terminating error
 $log = & $csc @cscArgs 2>&1
 $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 if ($LASTEXITCODE -ne 0) { throw ("Test compilation failed:`n" + ($log | Out-String)) }
 foreach ($w in @($log | Where-Object { "$_" -match 'warning CS' })) { Write-Warning "$w" }
 $ErrorActionPreference = 'Continue'
 & $exe
 $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 if ($LASTEXITCODE -ne 0) { throw "AppGuard tests failed (exit $LASTEXITCODE)." }

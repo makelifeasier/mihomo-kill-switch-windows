@@ -9,10 +9,11 @@ outside -OutputDirectory. Opens no WFP session and installs nothing.
 #>
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build')
+    [string]$OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 $csc = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { throw "Missing .NET Framework 4.x compiler: $csc" }
 
@@ -32,6 +33,7 @@ $cscArgs = @(
 $ErrorActionPreference = 'Continue'
 $log = & $csc @cscArgs 2>&1
 $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 if ($LASTEXITCODE -ne 0) { throw ("csc.exe failed:`n" + ($log | Out-String)) }
 $warnings = @($log | Where-Object { "$_" -match 'warning CS' })
 foreach ($w in $warnings) { Write-Warning "$w" }

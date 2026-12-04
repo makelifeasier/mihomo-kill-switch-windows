@@ -71,7 +71,7 @@ namespace MihomoAppGuard
             foreach (string sub in new[] { "pending", "protected" }) LockDirectory(Path.Combine(dir, sub));
         }
 
-        private static void LockDirectory(string dir)
+        internal static void LockDirectory(string dir)
         {
             Directory.CreateDirectory(dir);
             if ((new DirectoryInfo(dir).Attributes & FileAttributes.ReparsePoint) != 0)
@@ -92,8 +92,8 @@ namespace MihomoAppGuard
         public string InstallRoot;                          // directory of the service executable
         public IPathFacts PathFacts = new RealPathFacts();
         public Func<string, string> UntrustedWriter = FileTrust.UntrustedWriter;
-        /// <summary>Number of product filters installed by the other hosting (used for safe handover).</summary>
-        public Func<Hosting, int> ForeignHostingFilterCount;
+        public Func<string, string> UntrustedExecutor = FileTrust.UntrustedExecutor;
+        public Func<RulePlan, IList<byte[]>, bool> HandoverPlanInstalled;
         public Func<int, int, Uri, EgressObserver> ObserverFactory = delegate(int port, int timeout, Uri uri) { return new EgressObserver(port, uri, timeout, null); };
         public int EgressTimeoutMs = 15000;
     }
@@ -118,8 +118,8 @@ namespace MihomoAppGuard
         private List<string> warnings = new List<string>();
         private string lastEvent = "";
         private bool inconsistent;
-        private readonly CheckTracker firstHop = new CheckTracker { Name = "FirstHop" };
-        private readonly CheckTracker egress = new CheckTracker { Name = "Egress" };
+        private CheckTracker firstHop = new CheckTracker { Name = "FirstHop" };
+        private CheckTracker egress = new CheckTracker { Name = "Egress" };
         private DateTime nextFirstHopUtc = DateTime.MinValue;
         private DateTime nextEgressUtc = DateTime.MinValue;
         private DateTime nextInspectUtc = DateTime.MinValue;
@@ -227,10 +227,8 @@ namespace MihomoAppGuard
                 lastError = "Startup could not re-validate the stored policy (" + cause.Message + "). Installed rules were retained" +
                     (plan != null ? " and are monitored." : "; they could not be matched to the policy. Apply again or disable.");
             }
-            if (stored.ProtectedProxy != null)
-            {
-                try { supervisor.Configure(stored.ProtectedProxy); } catch (Exception) { }
-            }
+            // Reconciliation failed. Keep existing restrictions, but do not start an unverified proxy.
+            supervisor.Configure(null);
         }
 
         private void StartTimer()
@@ -304,14 +302,16 @@ namespace MihomoAppGuard
 
             if (!next.Enabled) { DisableLocked(next); return; }
 
+            CheckInstallLayout(next);
+            List<byte[]> ids = ResolveIdentities(next);
             if (hosting == Hosting.Persistent && !next.ServiceHosting)
             {
                 // Handover to a tray-hosted session: never drop persistent rules until session rules exist.
-                int sessionFilters = options.ForeignHostingFilterCount != null ? options.ForeignHostingFilterCount(Hosting.Session) : 0;
-                if (sessionFilters == 0)
-                    throw new PolicyException("Start the session host before turning service hosting off; persistent rules were kept.");
-                executor.RemoveAll();
+                RulePlan sessionPlan = RulePlanner.Build(next, Hosting.Session);
+                if (options.HandoverPlanInstalled == null || !options.HandoverPlanInstalled(sessionPlan, ids))
+                    throw new PolicyException("The session host has not installed this complete policy; persistent rules were kept.");
                 store.Save(PolicyJson.Serialize(next));
+                executor.RemoveAll();
                 supervisor.Configure(null);
                 lock (stateGate)
                 {
@@ -322,8 +322,6 @@ namespace MihomoAppGuard
                 return;
             }
 
-            CheckInstallLayout(next);
-            List<byte[]> ids = ResolveIdentities(next);
             RulePlan plan = RulePlanner.Build(next, hosting);
             RulePlanner.AssertInvariants(plan);
 
@@ -370,6 +368,8 @@ namespace MihomoAppGuard
             {
                 effective = next; effectivePlan = plan; effectiveAppIds = ids;
                 lastError = ""; inconsistent = false; lastAppliedUtc = DateTime.UtcNow; warnings = newWarnings;
+                firstHop = new CheckTracker { Name = "FirstHop" };
+                egress = new CheckTracker { Name = "Egress" };
                 if (supervisor.LintWarnings != null) warnings.AddRange(supervisor.LintWarnings);
             }
             nextFirstHopUtc = DateTime.UtcNow.AddSeconds(10);
@@ -419,6 +419,9 @@ namespace MihomoAppGuard
                 string why = options.UntrustedWriter(path);
                 if (why != null) throw new PolicyException("Protected proxy files must be writable only by administrators: " + why);
             }
+            string execution = options.UntrustedExecutor(p.ProtectedProxy.Executable);
+            if (execution != null)
+                throw new PolicyException("The protected proxy executable must be restricted to administrators and SYSTEM: " + execution);
         }
 
         private List<byte[]> ResolveIdentities(AppPolicy p)
@@ -446,7 +449,8 @@ namespace MihomoAppGuard
             lock (stateGate) { p = effective; plan = effectivePlan; }
             if (!p.Enabled || p.ProtectedProxy == null || plan == null) return;
             FirstHopResult r = SocketClassifier.CheckFirstHop(sockets.Snapshot(), supervisor.Pid, p.ProtectedProxy.FirstHops);
-            lock (stateGate) firstHop.Record(r.Verdict.ToString(), r.Verdict == FirstHopVerdict.Match, r.Detail, null);
+            lock (stateGate) if (ReferenceEquals(plan, effectivePlan))
+                firstHop.Record(r.Verdict.ToString(), r.Verdict == FirstHopVerdict.Match, r.Detail, null);
         }
 
         public void RunEgressCheck()
@@ -459,10 +463,34 @@ namespace MihomoAppGuard
                 lock (stateGate) egress.Record("NotConfigured", false, "No egress observer configured; final egress is unverified.", null);
                 return;
             }
+            int pid = supervisor.Pid;
+            if (!TrustedListener(p.ProtectedProxy, pid) || !executor.Inspect(plan).Complete)
+            {
+                lock (stateGate) if (ReferenceEquals(plan, effectivePlan))
+                    egress.Record("ProxyUnavailable", false, "No verified protected listener with complete application rules.", null);
+                return;
+            }
             EgressObserver obs = options.ObserverFactory(p.ProtectedProxy.Port, options.EgressTimeoutMs, new Uri(p.Verification.ObserverUrl));
-            EgressResult r = obs.Check(p.Verification.ExpectedExitIps);
+            EgressResult r = obs.Check(p.Verification.ExpectedExitIps, delegate(System.Net.IPEndPoint client)
+            {
+                return supervisor.Pid == pid && executor.Inspect(plan).Complete &&
+                    SocketClassifier.HasProxyConnection(sockets.Snapshot(), pid, p.ProtectedProxy.Port, client);
+            });
             // Verification never changes rules: a failure leaves enforcement exactly as it was.
-            lock (stateGate) egress.Record(r.Verdict.ToString(), r.Verdict == EgressVerdict.Match, r.Detail, r.ObservedTag);
+            bool listenerStillTrusted = TrustedListener(p.ProtectedProxy, pid) && executor.Inspect(plan).Complete;
+            lock (stateGate)
+            {
+                if (!ReferenceEquals(plan, effectivePlan)) return;
+                if (listenerStillTrusted)
+                    egress.Record(r.Verdict.ToString(), r.Verdict == EgressVerdict.Match, r.Detail, r.ObservedTag);
+                else egress.Record("ProxyUnavailable", false, "The protected listener or policy changed during verification.", null);
+            }
+        }
+
+        private bool TrustedListener(ProtectedProxySettings proxy, int pid)
+        {
+            return pid > 0 && supervisor.Pid == pid && !supervisor.ConfigDrift &&
+                SocketClassifier.CheckListener(sockets.Snapshot(), proxy.Port, proxy.Executable, sockets.ImageOf, pid).Verdict == ListenerVerdict.Owned;
         }
 
         private void SetError(string message) { lock (stateGate) lastError = message; }
@@ -568,8 +596,7 @@ namespace MihomoAppGuard
                 {
                     ListenerResult lr = SocketClassifier.CheckListener(sockets.Snapshot(), p.ProtectedProxy.Port, p.ProtectedProxy.Executable, sockets.ImageOf);
                     proxy["Listener"] = lr.Verdict.ToString();
-                    pathVerified = rulesState == "Active" && supervisor.State == ProxyState.Running && !supervisor.ConfigDrift &&
-                                   lr.Verdict == ListenerVerdict.Owned;
+                    pathVerified = rulesState == "Active" && allVerified && TrustedListener(p.ProtectedProxy, supervisor.Pid);
                 }
                 catch (Exception ex) { proxy["Listener"] = "Unknown: " + ex.Message; }
             }
@@ -641,12 +668,12 @@ namespace MihomoAppGuard
                     try { Apply(parsed.Policy); }
                     catch (PolicyException ex)
                     {
-                        SetError("Change rejected: " + ex.Message + " The last effective protection was kept.");
+                        SetError("Change rejected: " + ex.Message + " Inspect the current rule status before retrying.");
                         throw;
                     }
                     catch (Exception ex)
                     {
-                        SetError("Apply failed: " + ex.Message + " The last effective protection was kept.");
+                        SetError("Apply failed: " + ex.Message + " Inspect the current rule status before retrying.");
                         Dictionary<string, object> e = PipeServer.Error("apply_failed", ex.Message);
                         e["Status"] = BuildStatus();
                         return e;

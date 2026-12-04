@@ -30,8 +30,7 @@ namespace MihomoAppGuard
         protected override void OnStart(string[] args)
         {
             // Take ownership of the machine-state directory before reading anything from it.
-            try { FilePolicyStore.EnsureProtectedDirectory(FilePolicyStore.DefaultDirectory); }
-            catch (Exception ex) { EventLog.WriteEntry("Could not lock " + FilePolicyStore.DefaultDirectory + ": " + ex.Message, EventLogEntryType.Warning); }
+            FilePolicyStore.EnsureProtectedDirectory(FilePolicyStore.DefaultDirectory);
             HostParts parts = Program.CreateHost(Hosting.Persistent);
             executor = parts.Executor;
             engine = parts.Engine;
@@ -75,18 +74,27 @@ namespace MihomoAppGuard
             var supervisor = new ProxySupervisor(sockets, work);
             var options = new EngineOptions {
                 InstallRoot = InstallRoot,
-                ForeignHostingFilterCount = CountFilters
+                HandoverPlanInstalled = IsPlanInstalled
             };
             var store = new FilePolicyStore(PolicyPath) { UntrustedWriter = FileTrust.UntrustedWriter };
             var engine = new AppGuardEngine(hosting, executor, store, sockets, supervisor, options);
             return new HostParts { Executor = executor, Engine = engine };
         }
 
-        private static int CountFilters(Hosting which)
+        private static bool IsPlanInstalled(RulePlan plan, IList<byte[]> expectedAppIds)
         {
-            if (which == Hosting.Session) return WfpInspect.CountSessionFilters();
-            // A persistent executor opens a short-lived, non-dynamic handle per call and only reads here.
-            using (var probe = new WfpRuleExecutor(Hosting.Persistent)) return probe.ListProductFilters().Count;
+            using (var reader = new WfpRuleExecutor(plan.Hosting))
+            {
+                InstalledState state = reader.Inspect(plan);
+                if (!state.Complete) return false;
+                for (int i = 0; i < expectedAppIds.Count; i++)
+                {
+                    byte[] id;
+                    if (!state.InstalledAppIds.TryGetValue(i, out id) ||
+                        !System.Linq.Enumerable.SequenceEqual(id, expectedAppIds[i])) return false;
+                }
+                return true;
+            }
         }
 
         public static int Main(string[] args)
@@ -181,8 +189,21 @@ namespace MihomoAppGuard
                     }
                 }
             }
-            catch (InvalidOperationException) { Console.WriteLine("service: not installed or not running"); }
-            catch (System.ServiceProcess.TimeoutException) { Console.Error.WriteLine("service: did not stop within 30 s; continuing (safe to retry)"); exit = 1; }
+            catch (InvalidOperationException ex)
+            {
+                var error = ex.InnerException as System.ComponentModel.Win32Exception;
+                if (error == null || error.NativeErrorCode != 1060)
+                {
+                    Console.Error.WriteLine("service: could not confirm stop (" + ex.Message + "); rules retained");
+                    return 1;
+                }
+                Console.WriteLine("service: not installed");
+            }
+            catch (System.ServiceProcess.TimeoutException)
+            {
+                Console.Error.WriteLine("service: did not stop within 30 s; rules retained");
+                return 1;
+            }
             try
             {
                 var store = new FilePolicyStore(PolicyPath);
@@ -197,7 +218,11 @@ namespace MihomoAppGuard
                     Console.WriteLine("policy: marked disabled");
                 }
             }
-            catch (Exception ex) { Console.Error.WriteLine("policy: could not mark disabled: " + ex.Message); exit = 1; }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("policy: could not mark disabled; rules retained: " + ex.Message);
+                return 1;
+            }
             try
             {
                 foreach (string line in WfpRuleExecutor.EmergencyRemove()) Console.WriteLine(line);
@@ -233,6 +258,7 @@ namespace MihomoAppGuard
                 if (!owned) { Console.Error.WriteLine("ERROR: a session host is already running."); return 1; }
                 try
                 {
+                    FilePolicyStore.EnsureProtectedDirectory(FilePolicyStore.DefaultDirectory);
                     HostParts parts = CreateHost(Hosting.Session);
                     using (parts.Executor)
                     using (parts.Engine)
@@ -251,16 +277,4 @@ namespace MihomoAppGuard
         }
     }
 
-    internal static class WfpInspect
-    {
-        /// <summary>Counts session-hosted product filters visible from outside the session host.</summary>
-        public static int CountSessionFilters()
-        {
-            using (var reader = new WfpRuleExecutor(Hosting.Session))
-            {
-                // A fresh dynamic session sees other sessions' objects but owns none of its own.
-                return reader.ListProductFilters().Count;
-            }
-        }
-    }
 }
