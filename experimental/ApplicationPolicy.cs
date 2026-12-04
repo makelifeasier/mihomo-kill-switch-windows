@@ -110,9 +110,9 @@ public sealed partial class ClashKillSwitch
                             Match(Protocol, MatchEqual, TypeUint8, new IntPtr(6)),
                             Match(RemotePort, MatchEqual, TypeUint16, new IntPtr(proxyPort)));
                         AddFilter(handle, ConnectV4, key, Block, 1, "Application IPv4 block",
-                            ApplicationFilterKey(slot, 1), Persistent | ClearActionRightFlag, app);
+                            ApplicationFilterKey(slot, 1), Persistent, app);
                         AddFilter(handle, ConnectV6, key, Block, 1, "Application IPv6 block",
-                            ApplicationFilterKey(slot, 2), Persistent | ClearActionRightFlag, app);
+                            ApplicationFilterKey(slot, 2), Persistent, app);
                     }
                     finally { FwpmFreeMemory0(ref appId); }
                 }

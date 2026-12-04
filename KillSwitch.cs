@@ -76,7 +76,9 @@ public sealed partial class ClashKillSwitch : IDisposable
 
     private const uint Permit = 0x1002;
     private const uint Block = 0x1001;
-    private const uint ClearActionRightFlag = 0x00000002;
+    // FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT. 0x2 is FWPM_FILTER_FLAG_BOOTTIME and must not be used here.
+    private const uint ClearActionRightFlag = 0x00000008;
+    private const uint BootTimeFilterFlag = 0x00000002;
     private const uint MatchEqual = 0;
     private const uint MatchFlagsAllSet = 6;
     private const uint TypeUint8 = 1;
