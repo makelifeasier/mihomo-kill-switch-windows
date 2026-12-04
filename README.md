@@ -1,5 +1,7 @@
 # Windows Mihomo / Clash Kill Switch（便携候选版 v1.1.0-rc7）
 
+[项目主页](https://makelifeasier.github.io/mihomo-kill-switch-windows/)
+
 这是一个使用 Windows Filtering Platform（WFP）动态规则防止代理上游断开或 TUN 消失后，本机流量经物理网卡直连泄露的 Windows 托盘工具。
 
 > **重要提示**：本工具仅面向已经在 Windows 上使用 Mihomo / Clash TUN 的用户。保护规则绑定在持有动态 WFP 会话的进程上，用户主动退出托盘进程后，Windows 会自动释放动态规则。
