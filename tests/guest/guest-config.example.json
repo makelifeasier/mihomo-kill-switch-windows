@@ -1,0 +1,27 @@
+{
+  "_comment": "Guest-only example. Documentation addresses only (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32). Replace with your lab addresses.",
+  "guestOnly": true,
+  "interfaces": [
+    { "alias": "Ethernet0", "ipv4Source": "192.0.2.10", "ipv6Source": "2001:db8:10::10", "peer": "peer-eth0", "pktmonComponentId": "" },
+    { "alias": "Ethernet1", "ipv4Source": "198.51.100.10", "ipv6Source": "", "peer": "peer-eth1", "pktmonComponentId": "" },
+    { "alias": "Meta", "ipv4Source": "203.0.113.1", "ipv6Source": "", "peer": "peer-tun", "pktmonComponentId": "" }
+  ],
+  "peers": [
+    { "name": "peer-eth0", "ipv4": "192.0.2.50", "ipv6": "2001:db8:10::50", "tcpPort": 7001, "udpPort": 7002 },
+    { "name": "peer-eth1", "ipv4": "198.51.100.50", "ipv6": "", "tcpPort": 7001, "udpPort": 7002 },
+    { "name": "peer-tun", "ipv4": "203.0.113.50", "ipv6": "", "tcpPort": 7001, "udpPort": 7002 }
+  ],
+  "resolverIp": "192.0.2.53",
+  "resolverIsEchoPeer": true,
+  "systemResolverIps": [ "192.0.2.53" ],
+  "dnsTestDomain": "guest-test.example",
+  "protectedProxyPort": 17890,
+  "appGuardExe": "C:\\Program Files\\Mihomo-Kill-Switch\\MihomoAppGuard.exe",
+  "policyFile": "C:\\GuestTest\\app-policy.guest.json",
+  "selectedProbe": "C:\\GuestTest\\bin\\SelectedProbe.exe",
+  "controlProbe": "C:\\GuestTest\\bin\\ControlProbe.exe",
+  "peerLogDirectory": "C:\\GuestTest\\peer-logs",
+  "holdSeconds": 20,
+  "capture": { "tool": "auto", "pktmonComponents": "nics", "fileSizeMb": 1024 },
+  "observer": { "httpsHost": "observer.example", "path": "/" }
+}
