@@ -50,7 +50,7 @@ public sealed class SublayerAuditItem
     public bool IsKnownGuard { get; set; }
 }
 
-public sealed class ClashKillSwitch : IDisposable
+public sealed partial class ClashKillSwitch : IDisposable
 {
     // Two alternating sublayer slots allow zero-gap atomic replacement when applying new settings live.
     public static readonly Guid SublayerKeyA = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdca");
@@ -813,6 +813,12 @@ public sealed class ClashKillSwitch : IDisposable
 
     private static void Add(IntPtr engine, Guid layer, Guid sublayerKey, uint action, byte weight, string name, params Condition[] conditions)
     {
+        AddFilter(engine, layer, sublayerKey, action, weight, "Clash switch - " + name, Guid.NewGuid(), 0, conditions);
+    }
+
+    private static void AddFilter(IntPtr engine, Guid layer, Guid sublayerKey, uint action, byte weight,
+        string name, Guid key, uint flags, params Condition[] conditions)
+    {
         int size = Marshal.SizeOf(typeof(Condition));
         IntPtr memory = conditions.Length == 0 ? IntPtr.Zero : Marshal.AllocHGlobal(size * conditions.Length);
         try
@@ -820,10 +826,11 @@ public sealed class ClashKillSwitch : IDisposable
             for (int i = 0; i < conditions.Length; i++)
                 Marshal.StructureToPtr(conditions[i], IntPtr.Add(memory, i * size), false);
             var filter = new Filter {
-                Key = Guid.NewGuid(),
+                Key = key,
+                Flags = flags,
                 Layer = layer,
                 Sublayer = sublayerKey,
-                Display = new Display { Name = "Clash switch - " + name },
+                Display = new Display { Name = name },
                 Weight = new Value { Type = TypeUint8, Data = new IntPtr(weight) },
                 ConditionCount = (uint)conditions.Length,
                 Conditions = memory,
