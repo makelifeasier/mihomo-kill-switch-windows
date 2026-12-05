@@ -258,6 +258,22 @@ namespace MihomoAppGuard
         private static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder name, ref int size);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenSCManager(string machine, string database, uint access);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+        [DllImport("advapi32.dll")]
+        private static extern bool QueryServiceStatusEx(IntPtr service, int infoLevel, out ServiceStatusProcess status,
+            int size, out int needed);
+        [DllImport("advapi32.dll")]
+        private static extern bool CloseServiceHandle(IntPtr service);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ServiceStatusProcess
+        {
+            public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode;
+            public uint CheckPoint, WaitHint, ProcessId, ServiceFlags;
+        }
 
         public const PipeAccessRights ClientRights = PipeAccessRights.ReadData | PipeAccessRights.WriteData | PipeAccessRights.ReadAttributes;
 
@@ -276,8 +292,33 @@ namespace MihomoAppGuard
             finally { CloseHandle(h); }
         }
 
+        private static bool IsInstalledServiceProcess(NamedPipeClientStream pipe)
+        {
+            // A standard user might be denied image queries on the LocalSystem process.
+            // SCM supplies the PID of the exact registered service to callers with query-status permission.
+            int pipePid;
+            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out pipePid) || pipePid <= 0) return false;
+            IntPtr manager = OpenSCManager(null, null, 1); // SC_MANAGER_CONNECT
+            if (manager == IntPtr.Zero) return false;
+            try
+            {
+                IntPtr service = OpenService(manager, AppGuardConstants.ServiceName, 4); // SERVICE_QUERY_STATUS
+                if (service == IntPtr.Zero) return false;
+                try
+                {
+                    ServiceStatusProcess status;
+                    int needed;
+                    return QueryServiceStatusEx(service, 0, out status, Marshal.SizeOf(typeof(ServiceStatusProcess)), out needed) &&
+                        status.CurrentState == 4 && status.ProcessId == (uint)pipePid; // SERVICE_RUNNING
+                }
+                finally { CloseServiceHandle(service); }
+            }
+            finally { CloseServiceHandle(manager); }
+        }
+
         /// <param name="expectedServerImage">Full path of the installed service executable. Null skips the check (tests only).</param>
-        public static string Send(string pipeName, string requestJson, string expectedServerImage, int timeoutMs)
+        public static string Send(string pipeName, string requestJson, string expectedServerImage, int timeoutMs,
+            bool allowInstalledServicePid = false)
         {
             // Explicit rights: PipeDirection.InOut would request GENERIC_WRITE, which includes FILE_CREATE_PIPE_INSTANCE
             // (the same bit as FILE_APPEND_DATA). The pipe ACL deliberately withholds that right from clients.
@@ -289,7 +330,10 @@ namespace MihomoAppGuard
                 if (expectedServerImage != null)
                 {
                     string image = ServerImage(pipe);
-                    if (image == null || !string.Equals(image, expectedServerImage, StringComparison.OrdinalIgnoreCase))
+                    bool verified = image != null
+                        ? string.Equals(image, expectedServerImage, StringComparison.OrdinalIgnoreCase)
+                        : allowInstalledServicePid && pipeName == AppGuardConstants.PipeName && IsInstalledServiceProcess(pipe);
+                    if (!verified)
                         throw new IpcException("The pipe is not served by the installed application protection service.");
                 }
                 Framing.WriteFrame(pipe, requestJson);

@@ -17,6 +17,7 @@ namespace MihomoAppGuard
     public sealed class SelectedIdentity
     {
         public string Path;
+        public string PackageFamily;
         public IdentityRole Role;
         // Required for helpers: a helper image is shared by every caller that delegates to it.
         public bool SharedScopeAcknowledged;
@@ -57,6 +58,7 @@ namespace MihomoAppGuard
         public int SchemaVersion = CurrentSchema;
         public bool Enabled;
         public bool ServiceHosting = true;
+        public bool ProtectSystemDns;
         public List<SelectedIdentity> Applications = new List<SelectedIdentity>();
         public ProtectedProxySettings ProtectedProxy;
         public VerificationSettings Verification = new VerificationSettings();
@@ -141,11 +143,13 @@ namespace MihomoAppGuard
             if (schema != AppPolicy.CurrentSchema)
                 throw new PolicyException("Unsupported policy SchemaVersion " + schema.ToString(CultureInfo.InvariantCulture) + ".");
 
-            AllowKeys(root, "policy", "SchemaVersion", "Enabled", "ServiceHosting", "Applications", "ProtectedProxy", "Verification");
+            AllowKeys(root, "policy", "SchemaVersion", "Enabled", "ServiceHosting", "ProtectSystemDns", "Applications", "ProtectedProxy", "Verification");
             var p = new AppPolicy();
             p.Enabled = ReadBool(Require(root, "Enabled"), "Enabled");
             object hosting;
             p.ServiceHosting = root.TryGetValue("ServiceHosting", out hosting) ? ReadBool(hosting, "ServiceHosting") : true;
+            object dns;
+            p.ProtectSystemDns = root.TryGetValue("ProtectSystemDns", out dns) && ReadBool(dns, "ProtectSystemDns");
 
             object apps;
             if (root.TryGetValue("Applications", out apps) && apps != null)
@@ -153,9 +157,15 @@ namespace MihomoAppGuard
                 foreach (object item in ReadArray(apps, "Applications"))
                 {
                     var o = ReadObject(item, "Applications[]");
-                    AllowKeys(o, "Applications[]", "Path", "Role", "SharedScopeAcknowledged");
+                    AllowKeys(o, "Applications[]", "Path", "PackageFamily", "Role", "SharedScopeAcknowledged");
                     var id = new SelectedIdentity();
-                    id.Path = ReadString(Require(o, "Path"), "Path");
+                    object path, packageFamily;
+                    bool hasPath = o.TryGetValue("Path", out path);
+                    bool hasPackage = o.TryGetValue("PackageFamily", out packageFamily);
+                    if (hasPath == hasPackage)
+                        throw new PolicyException("Select exactly one Path or PackageFamily for each application.");
+                    if (hasPath) id.Path = ReadString(path, "Path");
+                    else id.PackageFamily = NormalizeSupportedPackageFamily(ReadString(packageFamily, "PackageFamily"));
                     object role;
                     string roleText = o.TryGetValue("Role", out role) ? ReadString(role, "Role") : "Application";
                     if (roleText == "Application") id.Role = IdentityRole.Application;
@@ -205,6 +215,13 @@ namespace MihomoAppGuard
             return new PolicyParseResult { Policy = p };
         }
 
+        internal static string NormalizeSupportedPackageFamily(string name)
+        {
+            foreach (string supported in new[] { "OpenAI.Codex_2p2nqsd0c76g0", "Claude_pzs8sxrjxfjjc" })
+                if (String.Equals(name, supported, StringComparison.OrdinalIgnoreCase)) return supported;
+            throw new PolicyException("PackageFamily must be a supported, exact signed desktop package family.");
+        }
+
         private static PolicyParseResult MigrateSchema0(Dictionary<string, object> root)
         {
             AllowKeys(root, "schema 0 policy", "Paths", "ProxyPort");
@@ -228,11 +245,13 @@ namespace MihomoAppGuard
             root["SchemaVersion"] = AppPolicy.CurrentSchema;
             root["Enabled"] = p.Enabled;
             root["ServiceHosting"] = p.ServiceHosting;
+            if (p.ProtectSystemDns) root["ProtectSystemDns"] = true;
             var apps = new List<object>();
             foreach (SelectedIdentity id in p.Applications)
             {
                 var o = new Dictionary<string, object>();
-                o["Path"] = id.Path;
+                if (id.PackageFamily != null) o["PackageFamily"] = NormalizeSupportedPackageFamily(id.PackageFamily);
+                else o["Path"] = id.Path;
                 o["Role"] = id.Role == IdentityRole.Helper ? "Helper" : "Application";
                 if (id.SharedScopeAcknowledged) o["SharedScopeAcknowledged"] = true;
                 apps.Add(o);
@@ -405,9 +424,11 @@ namespace MihomoAppGuard
             if (p.SchemaVersion != AppPolicy.CurrentSchema) throw new PolicyException("Unsupported schema.");
             var warnings = new List<string>();
             if (!p.Enabled) return warnings;
+            if (p.ProtectSystemDns && !p.ServiceHosting)
+                throw new PolicyException("System DNS protection requires service hosting.");
 
             if (p.Applications.Count < 1 || p.Applications.Count > AppPolicy.MaxApplications)
-                throw new PolicyException("Select 1 to " + AppPolicy.MaxApplications.ToString(CultureInfo.InvariantCulture) + " executables.");
+                throw new PolicyException("Select 1 to " + AppPolicy.MaxApplications.ToString(CultureInfo.InvariantCulture) + " applications.");
             if (p.ProtectedProxy == null)
                 throw new PolicyException("Application protection requires a dedicated protected proxy.");
 
@@ -417,12 +438,20 @@ namespace MihomoAppGuard
             {
                 SelectedIdentity id = p.Applications[i];
                 string label = "Application " + (i + 1).ToString(CultureInfo.InvariantCulture);
+                if (id.PackageFamily != null)
+                {
+                    if (id.Path != null || id.Role != IdentityRole.Application || id.SharedScopeAcknowledged)
+                        throw new PolicyException(label + ": package families must be selected as applications without a path or helper scope.");
+                    id.PackageFamily = PolicyJson.NormalizeSupportedPackageFamily(id.PackageFamily);
+                    if (!seen.Add(id.PackageFamily)) throw new PolicyException(label + ": duplicate package family " + id.PackageFamily + ".");
+                    continue;
+                }
                 id.Path = NormalizeExecutablePath(id.Path, label);
                 string name = Path.GetFileName(id.Path).ToLowerInvariant();
                 if (Array.IndexOf(DeniedImageNames, name) >= 0)
                     throw new PolicyException(label + ": " + name + " hosts unrelated system work and cannot be selected.");
                 if (id.Path.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) >= 0)
-                    throw new PolicyException(label + ": packaged (MSIX) app paths change on update and cannot be tied to sockets reliably; packaged apps are not supported.");
+                    throw new PolicyException(label + ": select a supported MSIX application by package family instead of an executable path.");
                 bool shared = IsSharedHelperName(name) || id.Path.StartsWith(winDir, StringComparison.OrdinalIgnoreCase);
                 if (shared && id.Role != IdentityRole.Helper)
                     throw new PolicyException(label + ": " + name + " is shared by other programs. Add it as a helper and acknowledge the shared scope.");
@@ -436,6 +465,8 @@ namespace MihomoAppGuard
             }
 
             ProtectedProxySettings pp = p.ProtectedProxy;
+            if (p.ProtectSystemDns && pp.Port == 53)
+                throw new PolicyException("Port 53 is reserved for the dedicated DNS listener.");
             pp.Executable = NormalizeExecutablePath(pp.Executable, "Protected proxy");
             if (seen.Contains(pp.Executable))
                 throw new PolicyException("The protected proxy cannot also be a selected application.");

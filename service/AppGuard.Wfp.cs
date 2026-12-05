@@ -4,6 +4,8 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace MihomoAppGuard
 {
@@ -54,7 +56,7 @@ namespace MihomoAppGuard
         private const uint ActionPermit = 0x1002;
         private const uint MatchEqual = 0;
         private const uint MatchFlagsAllSet = 6;
-        private const uint TypeUint8 = 1, TypeUint16 = 2, TypeUint32 = 3, TypeByteBlob = 12;
+        private const uint TypeUint8 = 1, TypeUint16 = 2, TypeUint32 = 3, TypeByteBlob = 12, TypeSid = 13, TypeSecurityDescriptor = 14;
         private const uint TypeV4AddrMask = 0x100, TypeV6AddrMask = 0x101;
         private const uint ConditionFlagIsLoopback = 1;
 
@@ -65,8 +67,12 @@ namespace MihomoAppGuard
         // Listen layer keys are confirmed at runtime by FwpmLayerGetByKey0 before any filter is added.
         internal static readonly Guid LayerListenV4 = new Guid("88bb5dad-76d7-4227-9c71-df0a3ed7be7e");
         internal static readonly Guid LayerListenV6 = new Guid("7ac9de24-17dd-4814-b4bd-a9fbc95a321b");
+        internal static readonly Guid LayerBindV4 = new Guid("1247d66d-0b60-4a15-8d44-7155d0f53a0c");
+        internal static readonly Guid LayerBindV6 = new Guid("55a650e1-5f0a-4eca-a653-88f53b26aa8c");
 
         internal static readonly Guid FieldAppId = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
+        internal static readonly Guid FieldPackageId = new Guid("71bc78fa-f17c-4997-a602-6abb261f351c");
+        internal static readonly Guid FieldUserId = new Guid("af043a0a-b34d-4f86-979c-c90371af6e66");
         internal static readonly Guid FieldFlags = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
         internal static readonly Guid FieldLocalPort = new Guid("0c1ba1af-5765-453f-af22-a8f791ac775b");
         internal static readonly Guid FieldRemotePort = new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b");
@@ -221,6 +227,28 @@ namespace MihomoAppGuard
             finally { FwpmFreeMemory0(ref blob); }
         }
 
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+        private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr FreeSid(IntPtr sid);
+
+        internal static byte[] ResolvePackageSid(string family)
+        {
+            IntPtr sid;
+            Check(unchecked((uint)DeriveAppContainerSidFromAppContainerName(
+                PolicyJson.NormalizeSupportedPackageFamily(family), out sid)), "Resolve package SID");
+            try { return ReadSid(sid); }
+            finally { FreeSid(sid); }
+        }
+
+        private static byte[] ReadSid(IntPtr sid)
+        {
+            var value = new SecurityIdentifier(sid);
+            var bytes = new byte[value.BinaryLength];
+            value.GetBinaryForm(bytes, 0);
+            return bytes;
+        }
+
         private static byte[] ReadBlob(IntPtr blobPtr)
         {
             var blob = (ByteBlob)Marshal.PtrToStructure(blobPtr, typeof(ByteBlob));
@@ -228,6 +256,27 @@ namespace MihomoAppGuard
             var bytes = new byte[blob.Size];
             if (blob.Size > 0) Marshal.Copy(blob.Data, bytes, 0, (int)blob.Size);
             return bytes;
+        }
+
+        private static readonly RawSecurityDescriptor SystemDnsIdentity = new RawSecurityDescriptor(
+            "D:(A;;0x1;;;S-1-5-80-859482183-879914841-863379149-1145462774-2388618682)"); // NT SERVICE\Dnscache
+
+        private static byte[] DnsClientDescriptor()
+        {
+            byte[] bytes = new byte[SystemDnsIdentity.BinaryLength];
+            SystemDnsIdentity.GetBinaryForm(bytes, 0);
+            return bytes;
+        }
+
+        private static IntPtr AllocBlob(byte[] bytes, List<IntPtr> native)
+        {
+            IntPtr data = Marshal.AllocHGlobal(Math.Max(1, bytes.Length));
+            native.Add(data);
+            Marshal.Copy(bytes, 0, data, bytes.Length);
+            IntPtr blob = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ByteBlob)));
+            native.Add(blob);
+            Marshal.StructureToPtr(new ByteBlob { Size = (uint)bytes.Length, Data = data }, blob, false);
+            return blob;
         }
 
         /// <summary>Confirms that each layer used by the plan exists and exposes each condition field.</summary>
@@ -417,25 +466,33 @@ namespace MihomoAppGuard
                 var expectedKeys = new HashSet<Guid>();
                 if (expected != null)
                 {
+                    var packageSids = new Dictionary<int, byte[]>();
+                    for (int i = 0; i < expected.Identities.Count; i++)
+                    {
+                        string family = expected.Identities[i].PackageFamily;
+                        if (family != null) packageSids.Add(i, ResolvePackageSid(family));
+                    }
                     foreach (PlanFilter f in expected.Filters)
                     {
                         expectedKeys.Add(f.Key);
                         byte[] appId;
-                        if (!present.Contains(f.Key) || !ReadInstalledFilter(engine, f.Key, marker, out appId))
+                        PlanCondition identity = f.Conditions.Find(c => c.Field == PlanField.AppId || c.Field == PlanField.PackageSid);
+                        bool dnsClient = f.Conditions.Exists(c => c.Field == PlanField.DnsClient);
+                        if (!present.Contains(f.Key) || !ReadInstalledFilter(engine, f.Key, marker, identity, dnsClient, out appId))
                         {
                             state.MissingKeys.Add(f.Key);
                             continue;
                         }
 
                         state.PresentKeys.Add(f.Key);
-                        foreach (PlanCondition c in f.Conditions)
+                        if (identity != null)
                         {
-                            if (c.Field != PlanField.AppId) continue;
                             byte[] known;
-                            if (appId == null || (state.InstalledAppIds.TryGetValue(c.IdentitySlot, out known) &&
+                            if (appId == null || ((packageSids.TryGetValue(identity.IdentitySlot, out known) ||
+                                state.InstalledAppIds.TryGetValue(identity.IdentitySlot, out known)) &&
                                 !System.Linq.Enumerable.SequenceEqual(known, appId)))
                                 state.MissingKeys.Add(f.Key);
-                            else state.InstalledAppIds[c.IdentitySlot] = appId;
+                            else state.InstalledAppIds[identity.IdentitySlot] = appId;
                         }
                     }
                 }
@@ -450,7 +507,7 @@ namespace MihomoAppGuard
             return Encoding.ASCII.GetBytes("MihomoAppGuard/rules-2:" + plan.PolicyFingerprint);
         }
 
-        private static bool ReadInstalledFilter(IntPtr engine, Guid key, byte[] marker, out byte[] appId)
+        private static bool ReadInstalledFilter(IntPtr engine, Guid key, byte[] marker, PlanCondition identity, bool dnsClient, out byte[] appId)
         {
             appId = null;
             IntPtr filterPtr;
@@ -463,14 +520,21 @@ namespace MihomoAppGuard
                 if (filter.ProviderData.Size != marker.Length || filter.ProviderData.Data == IntPtr.Zero) return false;
                 for (int i = 0; i < marker.Length; i++)
                     if (Marshal.ReadByte(filter.ProviderData.Data, i) != marker[i]) return false;
+                if (identity == null && !dnsClient) return true;
+                Guid identityField = dnsClient ? FieldUserId : FieldKey(identity.Field);
                 int size = Marshal.SizeOf(typeof(Condition));
                 for (int i = 0; i < filter.ConditionCount; i++)
                 {
                     var c = (Condition)Marshal.PtrToStructure(IntPtr.Add(filter.Conditions, i * size), typeof(Condition));
-                    if (c.Field == FieldAppId && c.Value.Type == TypeByteBlob && c.Value.Data != IntPtr.Zero)
-                        appId = ReadBlob(c.Value.Data);
+                    if (c.Field != identityField || c.Match != MatchEqual || c.Value.Data == IntPtr.Zero) continue;
+                    if (dnsClient)
+                        return c.Value.Type == TypeSecurityDescriptor &&
+                            new RawSecurityDescriptor(ReadBlob(c.Value.Data), 0).GetSddlForm(AccessControlSections.Access) ==
+                            SystemDnsIdentity.GetSddlForm(AccessControlSections.Access);
+                    if (identity.Field == PlanField.PackageSid && c.Value.Type == TypeSid) appId = ReadSid(c.Value.Data);
+                    if (identity.Field == PlanField.AppId && c.Value.Type == TypeByteBlob) appId = ReadBlob(c.Value.Data);
                 }
-                return true;
+                return !dnsClient;
             }
             finally { FwpmFreeMemory0(ref filterPtr); }
         }
@@ -609,16 +673,20 @@ namespace MihomoAppGuard
         {
             switch (c.Field)
             {
+                case PlanField.DnsClient:
+                    return Cond(FieldUserId, MatchEqual, TypeSecurityDescriptor, AllocBlob(DnsClientDescriptor(), native));
+                case PlanField.PackageSid:
+                {
+                    byte[] id = appIds[c.IdentitySlot];
+                    IntPtr sid = Marshal.AllocHGlobal(id.Length);
+                    native.Add(sid);
+                    Marshal.Copy(id, 0, sid, id.Length);
+                    return Cond(FieldPackageId, MatchEqual, TypeSid, sid);
+                }
                 case PlanField.AppId:
                 {
                     byte[] id = appIds[c.IdentitySlot];
-                    IntPtr data = Marshal.AllocHGlobal(Math.Max(1, id.Length));
-                    native.Add(data);
-                    Marshal.Copy(id, 0, data, id.Length);
-                    IntPtr blob = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ByteBlob)));
-                    native.Add(blob);
-                    Marshal.StructureToPtr(new ByteBlob { Size = (uint)id.Length, Data = data }, blob, false);
-                    return Cond(FieldAppId, MatchEqual, TypeByteBlob, blob);
+                    return Cond(FieldAppId, MatchEqual, TypeByteBlob, AllocBlob(id, native));
                 }
                 case PlanField.LoopbackFlag:
                     return Cond(FieldFlags, MatchFlagsAllSet, TypeUint32, new IntPtr(ConditionFlagIsLoopback));
@@ -665,6 +733,8 @@ namespace MihomoAppGuard
                 case PlanLayer.RecvAcceptV6: return LayerRecvAcceptV6;
                 case PlanLayer.ListenV4: return LayerListenV4;
                 case PlanLayer.ListenV6: return LayerListenV6;
+                case PlanLayer.BindV4: return LayerBindV4;
+                case PlanLayer.BindV6: return LayerBindV6;
                 default: throw new NotSupportedException(layer.ToString());
             }
         }
@@ -674,6 +744,8 @@ namespace MihomoAppGuard
             switch (field)
             {
                 case PlanField.AppId: return FieldAppId;
+                case PlanField.PackageSid: return FieldPackageId;
+                case PlanField.DnsClient: return FieldUserId;
                 case PlanField.LoopbackFlag: return FieldFlags;
                 case PlanField.Protocol: return FieldProtocol;
                 case PlanField.RemotePort: return FieldRemotePort;

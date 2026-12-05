@@ -33,10 +33,14 @@ namespace MihomoAppGuard.Tests
                 Run("policy: schema 0 migration", PolicyMigration);
                 Run("identity: path normalization", IdentityNormalization);
                 Run("identity: selection rules", IdentitySelection);
+                Run("identity: package SID rule scope", PackageIdentityRules);
+                Run("identity: protected package launch gate", PackageLaunchGate);
                 Run("identity: proxy, hops, verification settings", ProxyAndVerificationValidation);
                 Run("plan: invariants and ownership keys", PlanInvariants);
                 Run("plan: arbitration simulation", PlanSimulation);
                 Run("plan: invariant guard rejects unscoped rules", PlanGuard);
+                Run("system DNS: explicit service scope and resolver reservation", SystemDnsPlan);
+                Run("system DNS: fence and route rollback order", SystemDnsRollbackOrder);
                 Run("ownership: cleanup classification", OwnershipClassification);
                 Run("engine: missing policy leaves rules untouched", EngineMissingPolicy);
                 Run("engine: failed transaction keeps last effective protection", EngineFailedTransaction);
@@ -189,7 +193,8 @@ namespace MihomoAppGuard.Tests
                         {
                             s.PresentKeys.Add(f.Key);
                             foreach (PlanCondition c in f.Conditions)
-                                if (c.Field == PlanField.AppId && InstalledIds != null && !s.InstalledAppIds.ContainsKey(c.IdentitySlot))
+                                if ((c.Field == PlanField.AppId || c.Field == PlanField.PackageSid) &&
+                                    InstalledIds != null && !s.InstalledAppIds.ContainsKey(c.IdentitySlot))
                                     s.InstalledAppIds[c.IdentitySlot] = InstalledIds[c.IdentitySlot];
                         }
                         else s.MissingKeys.Add(f.Key);
@@ -331,6 +336,50 @@ namespace MihomoAppGuard.Tests
 
         private static List<string> Warn(AppPolicy p, IPathFacts f) { return PolicyValidator.Validate(p, f); }
 
+        private static void PackageIdentityRules()
+        {
+            const string chat = "OpenAI.Codex_2p2nqsd0c76g0", claude = "Claude_pzs8sxrjxfjjc";
+            AppPolicy p = Policy(AppA);
+            p.Applications.Add(new SelectedIdentity { PackageFamily = chat.ToLowerInvariant() });
+            p.Applications.Add(new SelectedIdentity { PackageFamily = claude });
+            Warn(p, Facts());
+            AppPolicy parsed = PolicyJson.Parse(PolicyJson.Serialize(p)).Policy;
+            Equal(chat, parsed.Applications[1].PackageFamily, "canonical and version-independent");
+            Equal(null, parsed.Applications[1].Path, "no executable path on a package entry");
+            Throws<PolicyException>(() => PolicyJson.Parse(PolicyJson.Serialize(p).Replace(chat, "OpenAI.Codex_1234567890123")),
+                "look-alike publisher rejected");
+            Throws<PolicyException>(() => PolicyJson.Parse(PolicyJson.Serialize(p).Replace("\"PackageFamily\":", "\"Path\":\"C:/Apps/a.exe\",\"PackageFamily\":")),
+                "ambiguous identity rejected");
+            p.Applications.Add(new SelectedIdentity { PackageFamily = chat });
+            Throws<PolicyException>(() => Warn(p, Facts()), "duplicate family rejected");
+            RulePlan r = RulePlanner.Build(parsed, Hosting.Persistent);
+            Equal(14, r.Filters.Count(f => f.Conditions.Any(c => c.Field == PlanField.PackageSid)), "seven scoped filters per package");
+            Equal(SimVerdict.Block, Sim(r, PlanLayer.ConnectV4, 1, "192.0.2.4", 3478, 17, false, 0), "package direct STUN");
+            Equal(SimVerdict.Block, Sim(r, PlanLayer.ConnectV6, 2, "2001:db8::4", 443, 6, false, 0), "package direct IPv6 TCP");
+            Equal(SimVerdict.NoMatch, Sim(r, PlanLayer.ConnectV4, -1, "192.0.2.4", 3478, 17, false, 0), "unselected control");
+            Equal(SimVerdict.Permit, Sim(r, PlanLayer.ConnectV4, 2, "127.0.0.1", 17890, 6, true, 0), "package protected TCP");
+            byte[] chatSid = WfpRuleExecutor.ResolvePackageSid(chat);
+            byte[] claudeSid = WfpRuleExecutor.ResolvePackageSid(claude);
+            True(!chatSid.SequenceEqual(claudeSid), "different package families have distinct SIDs");
+            True(new SecurityIdentifier(chatSid, 0).Value.StartsWith("S-1-15-2-", StringComparison.Ordinal), "valid package SID");
+        }
+
+        private static void PackageLaunchGate()
+        {
+            const string family = "Claude_pzs8sxrjxfjjc";
+            const string status = "{\"Ok\":true,\"Status\":{\"RulesActive\":true,\"ProxyListenerVerified\":true," +
+                "\"Identities\":[{\"PackageFamily\":\"" + family + "\",\"Verified\":true}],\"Proxy\":{\"Port\":17890}}}";
+            var reply = (Dictionary<string, object>)PolicyJson.ParseValue(status);
+            Equal(17890, Program.ProtectedPackageLaunchPort(reply, family), "read trusted protected listener port");
+            Throws<InvalidOperationException>(() => Program.ProtectedPackageLaunchPort(reply, "OpenAI.Codex_2p2nqsd0c76g0"),
+                "unselected package refused");
+            foreach (string gate in new[] { "\"Ok\":true", "\"RulesActive\":true", "\"ProxyListenerVerified\":true", "\"Verified\":true" })
+            {
+                var off = (Dictionary<string, object>)PolicyJson.ParseValue(status.Replace(gate, gate.Replace("true", "false")));
+                Throws<InvalidOperationException>(() => Program.ProtectedPackageLaunchPort(off, family), "launch denied when " + gate + " is false");
+            }
+        }
+
         private static void ProxyAndVerificationValidation()
         {
             FakeFacts f = Facts();
@@ -401,6 +450,71 @@ namespace MihomoAppGuard.Tests
         {
             return PlanSimulator.Classify(p, new SimRequest { Layer = layer, IdentitySlot = slot, Remote = remote == null ? null : IPAddress.Parse(remote),
                 RemotePort = remotePort, Protocol = proto, Loopback = loop, LocalPort = localPort });
+        }
+
+        private static void SystemDnsPlan()
+        {
+            AppPolicy p = Policy(AppA);
+            True(!p.ProtectSystemDns && !p.Clone().ProtectSystemDns, "existing policy remains off");
+            p.ProtectSystemDns = true;
+            True(p.Clone().ProtectSystemDns, "explicit opt-in survives round trip");
+            p.ServiceHosting = false;
+            Throws<PolicyException>(() => Warn(p, Facts()), "shared DNS cannot use tray hosting");
+            p.ServiceHosting = true;
+            Warn(p, Facts());
+            RulePlan r = RulePlanner.Build(p, Hosting.Persistent);
+            Throws<PolicyException>(() => RulePlanner.Build(p, Hosting.Session), "strict rules cannot be built in a dynamic session");
+            var req = new SimRequest { Layer = PlanLayer.ConnectV4, DnsClient = true, RemotePort = 53, Protocol = 17,
+                Remote = IPAddress.Loopback, Loopback = true };
+            Equal(SimVerdict.Permit, PlanSimulator.Classify(r, req), "shared resolver can reach local DNS");
+            req.Remote = IPAddress.Parse("192.0.2.53"); req.Loopback = false;
+            Equal(SimVerdict.Block, PlanSimulator.Classify(r, req), "shared resolver cannot reach an external DNS");
+            req.RemotePort = 443; req.Protocol = 6;
+            Equal(SimVerdict.Block, PlanSimulator.Classify(r, req), "shared resolver cannot fall back to external HTTPS");
+            req.DnsClient = false;
+            Equal(SimVerdict.NoMatch, PlanSimulator.Classify(r, req), "ordinary unselected connection unaffected");
+            Equal(SimVerdict.Block, Sim(r, PlanLayer.BindV4, -1, null, 0, 17, false, 53), "foreign UDP bind blocked");
+            Equal(SimVerdict.Block, Sim(r, PlanLayer.RecvAcceptV4, -1, "127.0.0.1", 0, 17, true, 53), "foreign existing UDP listener blocked");
+            Equal(SimVerdict.Permit, Sim(r, PlanLayer.RecvAcceptV4, 1, "127.0.0.1", 0, 17, true, 53), "dedicated DNS owner permitted");
+            True(ProtectedConfigLint.HasSystemDnsListener("dns:\r\n  enable: true\r\n  listen: 127.0.0.1:53\r\n"), "requires explicit loopback DNS");
+            True(!ProtectedConfigLint.HasSystemDnsListener("dns:\n  enable: true\n  listen: 0.0.0.0:53\n"), "wildcard DNS refused");
+        }
+
+        private static void SystemDnsRollbackOrder()
+        {
+            var executor = new FakeExecutor(Hosting.Persistent);
+            var store = new MemoryStore();
+            var sockets = new FakeSockets();
+            var calls = new List<bool>();
+            var settings = new EngineOptions {
+                PathFacts = Facts(),
+                ConfigureSystemDns = delegate(bool enabled) {
+                    True(executor.Installed != null && executor.Installed.ProtectSystemDns,
+                        "route changes occur while the DNS fence is active");
+                    calls.Add(enabled);
+                }
+            };
+            using (var supervisor = new ProxySupervisor(sockets, Path.Combine(tempRoot, "dns-policy-run")))
+            using (var engine = new AppGuardEngine(Hosting.Persistent, executor, store, sockets, supervisor, settings))
+            {
+                AppPolicy app = Policy(AppA);
+                engine.Apply(app);
+                app.ProtectSystemDns = true;
+                sockets.Rows.Add(new SocketRow { Protocol = SocketProtocol.Udp, Pid = 8, LocalAddress = IPAddress.Loopback, LocalPort = 53 });
+                Throws<PolicyException>(() => engine.Apply(app), "existing DNS endpoint must be preserved");
+                Equal(0, calls.Count, "DNS policy untouched on port collision");
+                sockets.Rows.Clear();
+                store.FailSave = true;
+                Throws<PolicyException>(() => engine.Apply(app), "persistence failure rolls back both controls");
+                True(calls.SequenceEqual(new[] { true, false }), "DNS route cleaned up before restoring previous rules");
+                True(!executor.Installed.ProtectSystemDns, "original plan restored");
+                store.FailSave = false;
+                calls.Clear();
+                engine.Apply(app);
+                engine.Disable();
+                True(calls.SequenceEqual(new[] { true, false }), "explicit disable restores Windows DNS before removing the fence");
+                True(executor.Installed == null, "disabled policy leaves no filters");
+            }
         }
 
         private static void PlanSimulation()

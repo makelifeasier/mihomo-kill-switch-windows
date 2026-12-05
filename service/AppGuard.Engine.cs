@@ -94,6 +94,7 @@ namespace MihomoAppGuard
         public Func<string, string> UntrustedWriter = FileTrust.UntrustedWriter;
         public Func<string, string> UntrustedExecutor = FileTrust.UntrustedExecutor;
         public Func<RulePlan, IList<byte[]>, bool> HandoverPlanInstalled;
+        public Action<bool> ConfigureSystemDns;
         public Func<int, int, Uri, EgressObserver> ObserverFactory = delegate(int port, int timeout, Uri uri) { return new EgressObserver(port, uri, timeout, null); };
         public int EgressTimeoutMs = 15000;
     }
@@ -118,6 +119,7 @@ namespace MihomoAppGuard
         private List<string> warnings = new List<string>();
         private string lastEvent = "";
         private bool inconsistent;
+        private bool dnsRouteVerified;
         private CheckTracker firstHop = new CheckTracker { Name = "FirstHop" };
         private CheckTracker egress = new CheckTracker { Name = "Egress" };
         private DateTime nextFirstHopUtc = DateTime.MinValue;
@@ -282,13 +284,32 @@ namespace MihomoAppGuard
                 lock (stateGate) { plan = effectivePlan; ids = effectiveAppIds; }
                 if (plan == null) return;
                 InstalledState st = executor.Inspect(plan);
-                if (st.Complete) return;
-                try
+                if (!st.Complete)
                 {
-                    executor.Replace(plan, ids);
-                    SetEvent("Rules were incomplete (" + st.MissingKeys.Count + " missing, " + st.UnexpectedKeys.Count + " unexpected) and were re-applied.");
+                    try
+                    {
+                        executor.Replace(plan, ids);
+                        SetEvent("Rules were incomplete (" + st.MissingKeys.Count + " missing, " + st.UnexpectedKeys.Count + " unexpected) and were re-applied.");
+                    }
+                    catch (Exception ex)
+                    {
+                        SetError("Rules are incomplete and re-applying failed: " + ex.Message);
+                        return;
+                    }
                 }
-                catch (Exception ex) { SetError("Rules are incomplete and re-applying failed: " + ex.Message); }
+                if (plan.ProtectSystemDns)
+                {
+                    try
+                    {
+                        options.ConfigureSystemDns(true);
+                        lock (stateGate) dnsRouteVerified = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        lock (stateGate) dnsRouteVerified = false;
+                        SetError("System DNS route verification failed. The DNS fence remains active: " + ex.Message);
+                    }
+                }
             }
         }
 
@@ -304,7 +325,11 @@ namespace MihomoAppGuard
 
             if (!next.Enabled) { DisableLocked(next); return; }
 
+            if (next.ProtectSystemDns && (hosting != Hosting.Persistent || options.ConfigureSystemDns == null))
+                throw new PolicyException("The installed system service is required for system DNS protection.");
             CheckInstallLayout(next);
+            if (next.ProtectSystemDns)
+                CheckSystemDnsPortAvailable(next.ProtectedProxy);
             List<byte[]> ids = ResolveIdentities(next);
             if (hosting == Hosting.Persistent && !next.ServiceHosting)
             {
@@ -312,12 +337,25 @@ namespace MihomoAppGuard
                 RulePlan sessionPlan = RulePlanner.Build(next, Hosting.Session);
                 if (options.HandoverPlanInstalled == null || !options.HandoverPlanInstalled(sessionPlan, ids))
                     throw new PolicyException("The session host has not installed this complete policy; persistent rules were kept.");
-                store.Save(PolicyJson.Serialize(next));
-                executor.RemoveAll();
+                bool hadSystemDns = effectivePlan != null && effectivePlan.ProtectSystemDns;
+                if (hadSystemDns) options.ConfigureSystemDns(false);
+                try { store.Save(PolicyJson.Serialize(next)); }
+                catch
+                {
+                    if (hadSystemDns) options.ConfigureSystemDns(true);
+                    throw;
+                }
+                try { executor.RemoveAll(); }
+                catch
+                {
+                    if (hadSystemDns) options.ConfigureSystemDns(true);
+                    throw;
+                }
                 supervisor.Configure(null);
                 lock (stateGate)
                 {
                     effective = next; effectivePlan = null; effectiveAppIds = null; lastError = ""; inconsistent = false;
+                    dnsRouteVerified = false;
                     lastAppliedUtc = DateTime.UtcNow; warnings = newWarnings;
                 }
                 SetEvent("Service hosting turned off. Protection now lasts only while the session host (tray) runs.");
@@ -342,33 +380,59 @@ namespace MihomoAppGuard
                     alreadyInstalled = st.InstalledAppIds.TryGetValue(i, out installedId) && installedId.SequenceEqual(ids[i]);
                 }
             }
-            if (!alreadyInstalled) executor.Replace(plan, ids); // atomic; throws with previous rules intact
+            bool previousDns = previousPlan != null && previousPlan.ProtectSystemDns;
+            bool rulesReplaced = false, routeChanged = false;
             try
             {
+                if (previousDns && !next.ProtectSystemDns)
+                {
+                    routeChanged = true;
+                    options.ConfigureSystemDns(false);
+                }
+                if (!alreadyInstalled)
+                {
+                    executor.Replace(plan, ids);
+                    rulesReplaced = true;
+                }
+                if (next.ProtectSystemDns)
+                {
+                    routeChanged = true;
+                    options.ConfigureSystemDns(true);
+                }
                 if (reason != "startup") store.Save(PolicyJson.Serialize(next));
             }
-            catch (Exception saveError)
+            catch (Exception applyError)
             {
+                if (reason == "startup" || (!rulesReplaced && !routeChanged)) throw;
                 string rollback;
                 try
                 {
-                    if (previousPlan != null) executor.Replace(previousPlan, previousIds);
-                    else executor.RemoveAll();
+                    if (routeChanged && !previousDns) options.ConfigureSystemDns(false);
+                    if (rulesReplaced)
+                    {
+                        if (previousPlan != null) executor.Replace(previousPlan, previousIds);
+                        else executor.RemoveAll();
+                        rulesReplaced = false;
+                    }
+                    if (routeChanged && previousDns) options.ConfigureSystemDns(true);
                     rollback = "previous rules restored";
                 }
                 catch (Exception rbError)
                 {
                     lock (stateGate) inconsistent = true;
-                    rollback = "restoring previous rules also failed (" + rbError.Message + "); the new rules remain active";
-                    lock (stateGate) { effectivePlan = plan; effectiveAppIds = ids; }
+                    if (routeChanged) lock (stateGate) dnsRouteVerified = false;
+                    rollback = "restoring the previous state also failed (" + rbError.Message + "); verify the effective status";
+                    if (rulesReplaced)
+                        lock (stateGate) { effectivePlan = plan; effectiveAppIds = ids; }
                 }
-                throw new PolicyException("Saving the policy failed (" + saveError.Message + "); " + rollback + ".");
+                throw new PolicyException("Applying or saving the policy failed (" + applyError.Message + "); " + rollback + ".");
             }
 
             supervisor.Configure(next.ProtectedProxy);
             lock (stateGate)
             {
                 effective = next; effectivePlan = plan; effectiveAppIds = ids;
+                dnsRouteVerified = next.ProtectSystemDns;
                 lastError = ""; inconsistent = false; lastAppliedUtc = DateTime.UtcNow; warnings = newWarnings;
                 firstHop = new CheckTracker { Name = "FirstHop" };
                 egress = new CheckTracker { Name = "Egress" };
@@ -393,7 +457,20 @@ namespace MihomoAppGuard
         /// <summary>Explicit user disable: remove rules first, then record the disabled policy.</summary>
         private void DisableLocked(AppPolicy next)
         {
-            executor.RemoveAll();
+            bool hadSystemDns = effectivePlan != null && effectivePlan.ProtectSystemDns;
+            if (hosting == Hosting.Persistent && options.ConfigureSystemDns != null)
+                options.ConfigureSystemDns(false);
+            try { executor.RemoveAll(); }
+            catch
+            {
+                if (hadSystemDns)
+                {
+                    lock (stateGate) dnsRouteVerified = false;
+                    options.ConfigureSystemDns(true);
+                    lock (stateGate) dnsRouteVerified = true;
+                }
+                throw;
+            }
             supervisor.Configure(null);
             try { store.Save(PolicyJson.Serialize(next)); }
             catch (Exception ex)
@@ -405,6 +482,7 @@ namespace MihomoAppGuard
             lock (stateGate)
             {
                 effective = next; effectivePlan = null; effectiveAppIds = null;
+                dnsRouteVerified = false;
                 lastError = ""; inconsistent = false; lastAppliedUtc = DateTime.UtcNow;
             }
             SetEvent("Application protection disabled by an administrator.");
@@ -425,25 +503,34 @@ namespace MihomoAppGuard
             string execution = options.UntrustedExecutor(p.ProtectedProxy.Executable);
             if (execution != null)
                 throw new PolicyException("The protected proxy executable must be restricted to administrators and SYSTEM: " + execution);
+            if (p.ProtectSystemDns && !ProtectedConfigLint.HasSystemDnsListener(File.ReadAllText(p.ProtectedProxy.Config)))
+                throw new PolicyException("System DNS requires the protected Mihomo config to enable dns.listen on 127.0.0.1:53.");
         }
 
         private List<byte[]> ResolveIdentities(AppPolicy p)
         {
             var ids = new List<byte[]>();
-            var paths = new List<string>();
-            foreach (SelectedIdentity a in p.Applications) paths.Add(a.Path);
-            paths.Add(p.ProtectedProxy.Executable);
-            for (int i = 0; i < paths.Count; i++)
+            var identities = new List<SelectedIdentity>(p.Applications);
+            identities.Add(new SelectedIdentity { Path = p.ProtectedProxy.Executable });
+            for (int i = 0; i < identities.Count; i++)
             {
+                SelectedIdentity identity = identities[i];
+                string name = identity.PackageFamily ?? identity.Path;
                 byte[] id;
-                try { id = executor.ResolveAppId(paths[i]); }
-                catch (Exception ex) { throw new PolicyException("Cannot resolve identity for " + paths[i] + ": " + ex.Message); }
+                try { id = ResolveIdentity(identity.Path, identity.PackageFamily); }
+                catch (Exception ex) { throw new PolicyException("Cannot resolve identity for " + name + ": " + ex.Message); }
                 for (int j = 0; j < ids.Count; j++)
                     if (ids[j].SequenceEqual(id))
-                        throw new PolicyException("Duplicate identity: " + paths[i] + " and " + paths[j] + " resolve to the same image.");
+                        throw new PolicyException("Duplicate identity: " + name + " and " +
+                            (identities[j].PackageFamily ?? identities[j].Path) + " resolve to the same identity.");
                 ids.Add(id);
             }
             return ids;
+        }
+
+        private byte[] ResolveIdentity(string path, string packageFamily)
+        {
+            return packageFamily == null ? executor.ResolveAppId(path) : WfpRuleExecutor.ResolvePackageSid(packageFamily);
         }
 
         public void RunFirstHopCheck()
@@ -502,6 +589,32 @@ namespace MihomoAppGuard
                 SocketClassifier.CheckListener(sockets.Snapshot(), proxy.Port, proxy.Executable, sockets.ImageOf, pid).Verdict == ListenerVerdict.Owned;
         }
 
+        private bool SystemDnsListenerReady(int pid)
+        {
+            if (pid <= 0 || supervisor.ConfigDrift) return false;
+            bool udp = false, tcp = false;
+            foreach (SocketRow row in sockets.Snapshot())
+            {
+                if (row.LocalPort != 53 || (row.Protocol == SocketProtocol.Tcp && row.State != SocketRow.StateListen)) continue;
+                if (row.Pid != pid || !System.Net.IPAddress.Loopback.Equals(row.LocalAddress)) return false;
+                udp |= row.Protocol == SocketProtocol.Udp;
+                tcp |= row.Protocol == SocketProtocol.Tcp;
+            }
+            return udp && tcp && supervisor.Pid == pid;
+        }
+
+        private void CheckSystemDnsPortAvailable(ProtectedProxySettings proxy)
+        {
+            int pid = supervisor.Pid;
+            foreach (SocketRow row in sockets.Snapshot())
+            {
+                if (row.LocalPort != 53 || (row.Protocol == SocketProtocol.Tcp && row.State != SocketRow.StateListen)) continue;
+                if (row.Pid != pid || pid <= 0 || !System.Net.IPAddress.Loopback.Equals(row.LocalAddress) ||
+                    !String.Equals(sockets.ImageOf(pid), proxy.Executable, StringComparison.OrdinalIgnoreCase))
+                    throw new PolicyException("Another listener is using DNS port 53. System DNS protection was not changed.");
+            }
+        }
+
         private void SetError(string message) { lock (stateGate) lastError = message; }
         private void SetWarning(string message) { lock (stateGate) warnings.Add(message); }
         private void SetEvent(string message)
@@ -511,11 +624,11 @@ namespace MihomoAppGuard
 
         public Dictionary<string, object> BuildStatus()
         {
-            AppPolicy p; RulePlan plan; List<byte[]> ids; string err; DateTime? applied; List<string> warn; string evt; bool incon;
+            AppPolicy p; RulePlan plan; List<byte[]> ids; string err; DateTime? applied; List<string> warn; string evt; bool incon, dnsRoute;
             lock (stateGate)
             {
                 p = effective; plan = effectivePlan; ids = effectiveAppIds; err = lastError; applied = lastAppliedUtc;
-                warn = new List<string>(warnings); evt = lastEvent; incon = inconsistent;
+                warn = new List<string>(warnings); evt = lastEvent; incon = inconsistent; dnsRoute = dnsRouteVerified;
             }
             var s = new Dictionary<string, object>();
             s["Hosting"] = hosting.ToString();
@@ -552,17 +665,21 @@ namespace MihomoAppGuard
             var identities = new List<object>();
             bool allVerified = plan != null;
             var selectedImages = new List<string>();
+            bool includesPackages = false;
             if (plan != null)
             {
                 for (int i = 0; i < plan.Identities.Count; i++)
                 {
                     PlanIdentity pi = plan.Identities[i];
-                    if (pi.Kind == PlanIdentityKind.Selected) selectedImages.Add(pi.Path);
+                    bool packaged = pi.PackageFamily != null;
+                    if (packaged) includesPackages = true;
+                    else if (pi.Kind == PlanIdentityKind.Selected) selectedImages.Add(pi.Path);
                     var d = new Dictionary<string, object>();
-                    d["Path"] = pi.Path;
-                    d["Kind"] = pi.Kind == PlanIdentityKind.Selected ? pi.Role.ToString() : "ProtectedProxy";
-                    bool present = options.PathFacts.FileExists(pi.Path);
-                    d["Present"] = present;
+                    if (packaged) d["PackageFamily"] = pi.PackageFamily;
+                    else d["Path"] = pi.Path;
+                    d["Kind"] = packaged ? "Package" : pi.Kind == PlanIdentityKind.Selected ? pi.Role.ToString() : "ProtectedProxy";
+                    bool present = packaged || options.PathFacts.FileExists(pi.Path);
+                    if (!packaged) d["Present"] = present;
                     bool verified = false;
                     string detail;
                     byte[] installedId = null;
@@ -573,9 +690,9 @@ namespace MihomoAppGuard
                     {
                         try
                         {
-                            byte[] current = executor.ResolveAppId(pi.Path);
+                            byte[] current = ResolveIdentity(pi.Path, pi.PackageFamily);
                             verified = current.SequenceEqual(installedId);
-                            detail = verified ? "Path resolves to the identity in the installed rules." : "Path now resolves to a different identity; apply again.";
+                            detail = verified ? "Configured identity matches the installed rules." : "Configured identity differs from the installed rules; apply again.";
                         }
                         catch (Exception ex) { detail = "Identity could not be resolved: " + ex.Message; }
                     }
@@ -632,16 +749,31 @@ namespace MihomoAppGuard
                     audit["OtherLoopbackSockets"] = a.OtherLoopbackSockets;
                     audit["NonLoopbackSockets"] = a.NonLoopbackSockets;
                     audit["UnattributedProcesses"] = a.UnattributedProcesses;
+                    if (includesPackages)
+                        audit["Scope"] = "Win32 paths only. Packaged socket ownership is not measured by this audit.";
                     s["SocketAudit"] = audit;
                 }
                 catch (Exception ex) { s["SocketAudit"] = "Unavailable: " + ex.Message; }
             }
 
-            s["Dns"] = "NOT_PROTECTED: name lookups through the Windows DNS Client run in svchost.exe, a separate identity. " +
-                       "Selected apps' own UDP/TCP 53 is blocked, which does not establish DNS leak protection.";
+            if (!p.ProtectSystemDns)
+                s["Dns"] = "NOT_PROTECTED: name lookups through the Windows DNS Client run in svchost.exe, a separate identity. " +
+                           "Selected apps' own UDP/TCP 53 is blocked, which does not establish DNS leak protection.";
+            else
+            {
+                bool dnsReady = false;
+                try { dnsReady = rulesState == "Active" && SystemDnsListenerReady(proxyPid); }
+                catch (Exception) { }
+                s["DnsListenerVerified"] = dnsReady;
+                s["SystemDnsRouteVerified"] = dnsRoute;
+                s["Dns"] = rulesState == "Active"
+                    ? (dnsReady && dnsRoute ? "SYSTEM_DNS_RESTRICTED: loopback DNS route and supervised listener verified." :
+                        "SYSTEM_DNS_CLOSED: DNS rules remain active and the resolver route or listener is not verified.")
+                    : "SYSTEM_DNS_UNVERIFIED: expected system DNS restrictions are incomplete.";
+            }
             s["NotCovered"] = new object[] {
-                "Delegated requests made by other processes (DNS Client, BITS, WinHTTP auto-proxy, WebView2 hosts unless selected).",
-                "Packaged (MSIX) app identities.",
+                "Delegated requests by unselected processes. The separate system DNS option controls only Windows DNS Client.",
+                "Requests delegated to processes outside a selected package, including unselected shared browsers.",
                 "Enforcement before BFE loads persistent filters at boot, and during BFE interruption: unverified.",
                 "Flows authorized before rules were committed rely on ALE reauthorization: verify per guest matrix.",
                 "ICMP and raw sockets from selected apps: unverified."

@@ -93,8 +93,28 @@ A shared Mihomo instance (for example Clash Verge's core) is never accepted as t
 * Helpers (for example `msedgewebview2.exe`) need an explicit Helper role and acknowledgement: every program
   that delegates to them is restricted, and requests they do not carry are not covered. `svchost.exe`,
   shells and desktop hosts are refused.
-* Packaged (MSIX) apps are not supported: their image paths change on update and package identity has not
-  been tied to actual sockets.
+* Select the current ChatGPT package (`OpenAI.Codex_2p2nqsd0c76g0`) or Claude package
+  (`Claude_pzs8sxrjxfjjc`) from **Add app**. In schema 1 JSON, use an application entry with
+  `PackageFamily` as its identity, in place of `Path`. The service derives the package SID
+  from the exact family and matches it with `ALE_PACKAGE_ID`, so a package version change
+  within the same family keeps the identity. The package rule covers sockets classified by WFP
+  under that SID, including helpers that retain it. Independently hosted services or processes
+  with a different identity require their own coverage. `IdentityVerified` verifies the installed
+  SID, and the existing live socket audit measures Win32 paths only.
+  For a fresh protected desktop launch, close the existing app and run from a normal
+  desktop PowerShell window. The command checks the selected package rule and the supervised
+  proxy listener before requesting activation with a per-launch HTTP proxy and Chromium
+  WebRTC policy. Windows system proxy settings are left untouched.
+
+  ```powershell
+  .\MihomoAppGuard.exe --launch-protected-package OpenAI.Codex_2p2nqsd0c76g0
+  .\MihomoAppGuard.exe --launch-protected-package Claude_pzs8sxrjxfjjc
+  ```
+
+  Add `--session` if session hosting is active. The WFP rules block direct application TCP
+  and UDP independently of the launch flags. The WebRTC flag requests Chromium's
+  `disable_non_proxied_udp` behavior. The product does not inspect the ICE candidates that
+  the desktop apps may send inside allowed encrypted connections.
 * Browsers: selecting `chrome.exe`/`msedge.exe` covers every profile and tab of that installation, because
   their network service runs in the same image. A single profile cannot be selected.
 * A missing executable keeps its rules (they match the path if the file returns); status reports it. If startup
@@ -109,7 +129,31 @@ and egress checks are also reported separately, with verdicts `Match`, `Mismatch
 `NotObservable`, `ProxyUnavailable`, `ProxyRefused`, `Timeout`, `TlsFailure`, `HttpError`, `Malformed`,
 and `DRIFT`/`RECOVERED` events. An exit-IP match is an address match only; it does not establish route
 attribution or address type. Observed addresses are never logged; a per-run keyed tag is shown instead.
-Verification never changes rules. DNS is always reported `NOT_PROTECTED`.
+Verification never changes rules. Windows DNS Client is reported `NOT_PROTECTED` by default.
+
+## Opt-in system DNS protection
+
+The `ProtectSystemDns` policy field and the system DNS checkbox default to off. The option
+requires service hosting and affects Windows DNS Client queries from all apps. It installs an owned
+Windows NRPT root rule for `127.0.0.1`. The persistent WFP fence lets the DNS Client service use
+the dedicated IPv4 loopback resolver on port 53 and denies its other outbound traffic. The rules
+reserve the DNS bind and receive paths, including TCP and UDP. Explicit disable removes the owned
+NRPT route and then the WFP rules. Emergency cleanup does the same even when the app service is
+unavailable. Existing NRPT policies are preserved. A competing root policy fails activation, and
+more-specific policies may make those namespaces unavailable with the DNS fence on.
+
+The dedicated Mihomo config must include `dns.enable: true` and `dns.listen: 127.0.0.1:53`
+in its `dns` section. Configure its upstream to use the intended chain. For example,
+`'https://resolver.example/dns-query#second'` names a DoH endpoint and an existing second-hop
+policy called `second`. Configure bootstrap resolution and use literal proxy endpoint
+addresses where possible. The core's WFP rules still restrict all actual egress to approved first hops.
+`SystemDnsRouteVerified` and `DnsListenerVerified` report the applied local policy and listener,
+while the separate first-hop and egress checks describe the protected proxy path.
+
+If the dedicated resolver or its upstream fails, uncached Windows system lookups can fail.
+Unselected applications retain their own direct socket access. Their lookups also use the
+dedicated resolver when they call Windows DNS Client. LAN names need an upstream that knows
+the relevant zones. An unselected app's independent DNS stack is outside this option.
 
 ## Lifetime
 
@@ -137,7 +181,8 @@ Add `--session` to talk to the tray-bound session host.
 
 ## Not covered (reported as such)
 
-DNS through the Windows DNS Client; delegated requests by other processes; packaged apps; ICMP/raw sockets
+DNS through the Windows DNS Client when the separate option is off; delegated requests by unselected
+process identities; browser ICE candidate address disclosure; ICMP/raw sockets
 (unverified); boot window before BFE loads persistent filters and BFE interruption (unverified); flows
 authorized before a commit depend on ALE reauthorization (guest matrix). The dedicated proxy runs as a child
 of the LocalSystem service; running it under a less privileged account is a follow-up.

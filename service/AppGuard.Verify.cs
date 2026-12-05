@@ -268,6 +268,14 @@ namespace MihomoAppGuard
     /// </summary>
     public static class ProtectedConfigLint
     {
+        public static bool HasSystemDnsListener(string yaml)
+        {
+            Match dns = Regex.Match(yaml, @"(?m)^dns:[ \t]*(?:#[^\r\n]*)?\r?\n((?: +[^\r\n]*\r?(?:\n|$))*)");
+            return dns.Success &&
+                Regex.IsMatch(dns.Groups[1].Value, @"(?m)^  enable:[ \t]*true[ \t]*(?:#[^\r\n]*)?\r?$") &&
+                Regex.IsMatch(dns.Groups[1].Value, @"(?m)^  listen:[ \t]*(?:127\.0\.0\.1:53|'127\.0\.0\.1:53'|""127\.0\.0\.1:53"")[ \t]*(?:#[^\r\n]*)?\r?$");
+        }
+
         public static LintResult Check(string yaml, int port)
         {
             var r = new LintResult();

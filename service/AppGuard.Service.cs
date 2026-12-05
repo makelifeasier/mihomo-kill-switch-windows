@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
@@ -74,7 +75,8 @@ namespace MihomoAppGuard
             var supervisor = new ProxySupervisor(sockets, work);
             var options = new EngineOptions {
                 InstallRoot = InstallRoot,
-                HandoverPlanInstalled = IsPlanInstalled
+                HandoverPlanInstalled = IsPlanInstalled,
+                ConfigureSystemDns = hosting == Hosting.Persistent ? (Action<bool>)SystemDnsPolicy.SetLoopbackRoute : null
             };
             var store = new FilePolicyStore(PolicyPath) { UntrustedWriter = FileTrust.UntrustedWriter };
             var engine = new AppGuardEngine(hosting, executor, store, sockets, supervisor, options);
@@ -114,6 +116,9 @@ namespace MihomoAppGuard
                     case "--disable": return Client("disable", null, Has(args, "--session"));
                     case "--verify-now": return Client("verify-now", null, Has(args, "--session"));
                     case "--get-policy": return Client("get-policy", null, Has(args, "--session"));
+                    case "--launch-protected-package":
+                        if (args.Length < 2) return Usage();
+                        return LaunchProtectedPackage(args[1], Has(args, "--session"));
                     case "--apply":
                     {
                         if (args.Length < 2) return Usage();
@@ -141,6 +146,7 @@ namespace MihomoAppGuard
         {
             Console.Error.WriteLine("MihomoAppGuard.exe [--status|--disable|--verify-now|--get-policy] [--session]");
             Console.Error.WriteLine("MihomoAppGuard.exe --apply POLICY.json [--session]");
+            Console.Error.WriteLine("MihomoAppGuard.exe --launch-protected-package PACKAGE_FAMILY [--session]  (ordinary desktop user)");
             Console.Error.WriteLine("MihomoAppGuard.exe --session --parent PID   (tray-bound host; rules end when PID exits)");
             Console.Error.WriteLine("MihomoAppGuard.exe --emergency-remove       (elevated; removes product-owned rules only)");
             Console.Error.WriteLine("MihomoAppGuard.exe --uninstall-check        (exit 0 when no product rules remain)");
@@ -165,6 +171,79 @@ namespace MihomoAppGuard
             var d = PolicyJson.ParseValue(reply) as Dictionary<string, object>;
             object ok;
             return d != null && d.TryGetValue("Ok", out ok) && ok is bool && (bool)ok ? 0 : 1;
+        }
+
+        [ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IApplicationActivationManager
+        {
+            [PreserveSig]
+            int ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string app,
+                [MarshalAs(UnmanagedType.LPWStr)] string arguments, uint options, out uint processId);
+        }
+
+        private static int LaunchProtectedPackage(string packageFamily, bool session)
+        {
+            string family = PolicyJson.NormalizeSupportedPackageFamily(packageFamily);
+            int desktopSession;
+            using (Process self = Process.GetCurrentProcess()) desktopSession = self.SessionId;
+            if (desktopSession == 0 || IsElevated())
+                throw new InvalidOperationException("Launch as the ordinary user in the interactive desktop session.");
+
+            var json = new JavaScriptSerializer { MaxJsonLength = AppGuardConstants.MaxFrameBytes };
+            string pipe = session ? SessionPipeName : AppGuardConstants.PipeName;
+            string request = json.Serialize(new Dictionary<string, object> { { "Command", "status" } });
+            var reply = PolicyJson.ParseValue(AppGuardClient.Send(pipe, request, ExePath, 5000, !session)) as Dictionary<string, object>;
+            int port = ProtectedPackageLaunchPort(reply, family);
+
+            bool chatgpt = family == "OpenAI.Codex_2p2nqsd0c76g0";
+            string processName = chatgpt ? "ChatGPT" : "Claude";
+            Process[] candidates = Process.GetProcessesByName(processName);
+            try
+            {
+                foreach (Process candidate in candidates)
+                    if (candidate.SessionId == desktopSession)
+                        throw new InvalidOperationException("Close the existing " + processName + " desktop app before starting with protected settings.");
+            }
+            finally { foreach (Process candidate in candidates) candidate.Dispose(); }
+
+            string arguments = "--proxy-server=http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) +
+                " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+            var clsid = new Guid("45ba127d-10a8-46ea-8ab7-56ea9078943c");
+            var activation = (IApplicationActivationManager)Activator.CreateInstance(Type.GetTypeFromCLSID(clsid, true));
+            try
+            {
+                uint pid;
+                Marshal.ThrowExceptionForHR(activation.ActivateApplication(family + (chatgpt ? "!App" : "!Claude"), arguments, 0, out pid));
+                Console.WriteLine("App launch requested with the dedicated proxy and WebRTC policy.");
+            }
+            finally { Marshal.ReleaseComObject(activation); }
+            return 0;
+        }
+
+        internal static int ProtectedPackageLaunchPort(Dictionary<string, object> reply, string family)
+        {
+            object ok, raw;
+            var state = reply != null && reply.TryGetValue("Ok", out ok) && Object.Equals(ok, true) &&
+                reply.TryGetValue("Status", out raw) ? raw as Dictionary<string, object> : null;
+            if (state != null && state.TryGetValue("RulesActive", out raw) && Object.Equals(raw, true) &&
+                state.TryGetValue("ProxyListenerVerified", out raw) && Object.Equals(raw, true) &&
+                state.TryGetValue("Identities", out raw))
+            {
+                var entries = raw as System.Collections.IEnumerable;
+                if (entries != null)
+                {
+                    foreach (object entry in entries)
+                    {
+                        var identity = entry as Dictionary<string, object>;
+                        if (identity == null || !identity.TryGetValue("PackageFamily", out raw) || !Object.Equals(raw, family) ||
+                            !identity.TryGetValue("Verified", out raw) || !Object.Equals(raw, true)) continue;
+                        var proxy = state.TryGetValue("Proxy", out raw) ? raw as Dictionary<string, object> : null;
+                        if (proxy != null && proxy.TryGetValue("Port", out raw) && raw is int && (int)raw > 0 && (int)raw <= 65535)
+                            return (int)raw;
+                    }
+                }
+            }
+            throw new InvalidOperationException("The selected package and the protected proxy listener must both be verified before launch.");
         }
 
         /// <summary>
@@ -225,9 +304,10 @@ namespace MihomoAppGuard
             }
             try
             {
+                SystemDnsPolicy.SetLoopbackRoute(false);
                 foreach (string line in WfpRuleExecutor.EmergencyRemove()) Console.WriteLine(line);
             }
-            catch (Exception ex) { Console.Error.WriteLine("wfp: " + ex.Message + " (safe to retry)"); exit = 1; }
+            catch (Exception ex) { Console.Error.WriteLine("cleanup: " + ex.Message + " (safe to retry)"); exit = 1; }
             Console.WriteLine(exit == 0 ? "EMERGENCY_REMOVE_OK" : "EMERGENCY_REMOVE_INCOMPLETE");
             return exit;
         }

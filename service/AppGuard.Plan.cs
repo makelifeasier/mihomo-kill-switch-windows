@@ -8,15 +8,15 @@ using System.Net.Sockets;
 
 namespace MihomoAppGuard
 {
-    public enum PlanLayer { ConnectV4, ConnectV6, RecvAcceptV4, RecvAcceptV6, ListenV4, ListenV6 }
+    public enum PlanLayer { ConnectV4, ConnectV6, RecvAcceptV4, RecvAcceptV6, ListenV4, ListenV6, BindV4, BindV6 }
     public enum PlanAction { Permit, Block }
-    public enum PlanField { AppId, RemoteAddressV4, RemoteAddressV6, RemotePort, LocalPort, Protocol, LoopbackFlag }
+    public enum PlanField { AppId, RemoteAddressV4, RemoteAddressV6, RemotePort, LocalPort, Protocol, LoopbackFlag, PackageSid, DnsClient }
     public enum Hosting { Persistent, Session }
 
     public sealed class PlanCondition
     {
         public PlanField Field;
-        public int IdentitySlot = -1;    // AppId: index into RulePlan.Identities
+        public int IdentitySlot = -1;    // AppId or PackageSid: index into RulePlan.Identities
         public byte[] Address;           // network-order bytes; full-length match (/32 or /128)
         public int Number;               // port or protocol
     }
@@ -37,6 +37,7 @@ namespace MihomoAppGuard
     {
         public PlanIdentityKind Kind;
         public string Path;              // normalized Win32 path, for display and verification
+        public string PackageFamily;
         public IdentityRole Role;
     }
 
@@ -46,6 +47,7 @@ namespace MihomoAppGuard
         public Guid ProviderKey;
         public Guid SublayerKey;
         public int ProxyPort;
+        public bool ProtectSystemDns;
         public List<PlanIdentity> Identities = new List<PlanIdentity>();
         public List<PlanFilter> Filters = new List<PlanFilter>();
         public string PolicyFingerprint;
@@ -130,6 +132,7 @@ namespace MihomoAppGuard
                 ProviderKey = hosting == Hosting.Persistent ? ProductKeys.PersistentProvider : ProductKeys.SessionProvider,
                 SublayerKey = hosting == Hosting.Persistent ? ProductKeys.PersistentSublayer : ProductKeys.SessionSublayer,
                 ProxyPort = policy.ProtectedProxy.Port,
+                ProtectSystemDns = policy.ProtectSystemDns,
                 PolicyFingerprint = policy.Fingerprint()
             };
             int port = policy.ProtectedProxy.Port;
@@ -139,17 +142,18 @@ namespace MihomoAppGuard
             {
                 SelectedIdentity app = policy.Applications[i];
                 int id = plan.Identities.Count;
-                plan.Identities.Add(new PlanIdentity { Kind = PlanIdentityKind.Selected, Path = app.Path, Role = app.Role });
+                plan.Identities.Add(new PlanIdentity { Kind = PlanIdentityKind.Selected, Path = app.Path, PackageFamily = app.PackageFamily, Role = app.Role });
+                var identity = new PlanCondition { Field = app.PackageFamily == null ? PlanField.AppId : PlanField.PackageSid, IdentitySlot = id };
                 int rule = 0;
                 string tag = "app " + i.ToString(CultureInfo.InvariantCulture);
                 Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Permit, 15, tag + " protected proxy endpoint",
-                    App(id), Loop(), Addr(PlanField.RemoteAddressV4, loopback4), Num(PlanField.Protocol, TcpProtocol), Num(PlanField.RemotePort, port));
-                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Block, 1, tag + " block IPv4 connect", App(id));
-                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV6, PlanAction.Block, 1, tag + " block IPv6 connect", App(id));
-                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Permit, 13, tag + " accept loopback IPv4", App(id), Loop());
-                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Block, 1, tag + " block IPv4 accept", App(id));
-                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Permit, 13, tag + " accept loopback IPv6", App(id), Loop());
-                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Block, 1, tag + " block IPv6 accept", App(id));
+                    identity, Loop(), Addr(PlanField.RemoteAddressV4, loopback4), Num(PlanField.Protocol, TcpProtocol), Num(PlanField.RemotePort, port));
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Block, 1, tag + " block IPv4 connect", identity);
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV6, PlanAction.Block, 1, tag + " block IPv6 connect", identity);
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Permit, 13, tag + " accept loopback IPv4", identity, Loop());
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Block, 1, tag + " block IPv4 accept", identity);
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Permit, 13, tag + " accept loopback IPv6", identity, Loop());
+                Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Block, 1, tag + " block IPv6 accept", identity);
             }
 
             ProtectedProxySettings pp = policy.ProtectedProxy;
@@ -183,6 +187,23 @@ namespace MihomoAppGuard
                 "protected port accept IPv4 (others)", Num(PlanField.LocalPort, port), Num(PlanField.Protocol, TcpProtocol));
             Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 1, 5, PlanLayer.RecvAcceptV6, PlanAction.Block, 14,
                 "protected port accept IPv6 (others)", Num(PlanField.LocalPort, port), Num(PlanField.Protocol, TcpProtocol));
+            if (policy.ProtectSystemDns)
+            {
+                if (hosting != Hosting.Persistent) throw new PolicyException("System DNS protection requires a persistent rules owner.");
+                var resolver = new PlanCondition { Field = PlanField.DnsClient };
+                var dnsPort = Num(PlanField.LocalPort, 53);
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 0, PlanLayer.ConnectV4, PlanAction.Permit, 15,
+                    "system DNS to dedicated loopback resolver", resolver, Loop(), Addr(PlanField.RemoteAddressV4, loopback4), Num(PlanField.RemotePort, 53));
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 1, PlanLayer.ConnectV4, PlanAction.Block, 1, "system DNS external IPv4", resolver);
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 2, PlanLayer.ConnectV6, PlanAction.Block, 1, "system DNS external IPv6", resolver);
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 3, PlanLayer.BindV4, PlanAction.Permit, 15, "dedicated DNS IPv4 bind owner", App(proxyId), dnsPort);
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 4, PlanLayer.BindV4, PlanAction.Block, 14, "dedicated DNS IPv4 bind reservation", dnsPort);
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 5, PlanLayer.BindV6, PlanAction.Block, 14, "dedicated DNS IPv6 bind reservation", dnsPort);
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 6, PlanLayer.RecvAcceptV4, PlanAction.Block, 14, "dedicated DNS IPv4 receive reservation", dnsPort);
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 7, PlanLayer.RecvAcceptV6, PlanAction.Block, 14, "dedicated DNS IPv6 receive reservation", dnsPort);
+                Add(plan, hosting, PlanIdentityKind.ProtectedProxy, 2, 8, PlanLayer.RecvAcceptV4, PlanAction.Permit, 15, "dedicated DNS loopback receive owner",
+                    App(proxyId), Loop(), dnsPort);
+            }
             return plan;
         }
 
@@ -205,7 +226,7 @@ namespace MihomoAppGuard
 
         public static bool IsV6Layer(PlanLayer layer)
         {
-            return layer == PlanLayer.ConnectV6 || layer == PlanLayer.RecvAcceptV6 || layer == PlanLayer.ListenV6;
+            return layer == PlanLayer.ConnectV6 || layer == PlanLayer.RecvAcceptV6 || layer == PlanLayer.ListenV6 || layer == PlanLayer.BindV6;
         }
 
         /// <summary>Structural invariants checked before any WFP call and by the offline tests.</summary>
@@ -217,15 +238,24 @@ namespace MihomoAppGuard
                 if (!keys.Add(f.Key)) throw new InvalidOperationException("Duplicate filter key " + f.Key);
                 if (!ProductKeys.IsProductFilterKey(f.Key)) throw new InvalidOperationException("Filter key outside product namespace: " + f.Name);
                 if (f.Weight > 15) throw new InvalidOperationException("Weight out of range: " + f.Name);
-                bool hasApp = false, hasProtectedPort = false, hasTcp = false;
+                bool hasApp = false, hasProtectedPort = false, hasTcp = false, hasDnsPort = false;
                 foreach (PlanCondition c in f.Conditions)
                 {
-                    if (c.Field == PlanField.AppId)
+                    if (c.Field == PlanField.AppId || c.Field == PlanField.PackageSid)
                     {
                         if (c.IdentitySlot < 0 || c.IdentitySlot >= plan.Identities.Count) throw new InvalidOperationException("Bad identity slot: " + f.Name);
+                        if ((c.Field == PlanField.PackageSid) != (plan.Identities[c.IdentitySlot].PackageFamily != null))
+                            throw new InvalidOperationException("Identity condition type does not match its slot: " + f.Name);
+                        hasApp = true;
+                    }
+                    if (c.Field == PlanField.DnsClient)
+                    {
+                        if (!plan.ProtectSystemDns || (f.Layer != PlanLayer.ConnectV4 && f.Layer != PlanLayer.ConnectV6))
+                            throw new InvalidOperationException("Unexpected system DNS condition: " + f.Name);
                         hasApp = true;
                     }
                     if (c.Field == PlanField.LocalPort && c.Number == plan.ProxyPort) hasProtectedPort = true;
+                    if (c.Field == PlanField.LocalPort && c.Number == 53) hasDnsPort = true;
                     if (c.Field == PlanField.Protocol && c.Number == TcpProtocol) hasTcp = true;
                     if (c.Field == PlanField.RemoteAddressV4 && (IsV6Layer(f.Layer) || c.Address == null || c.Address.Length != 4))
                         throw new InvalidOperationException("IPv4 address on wrong layer: " + f.Name);
@@ -234,7 +264,9 @@ namespace MihomoAppGuard
                 }
                 bool listen = f.Layer == PlanLayer.ListenV4 || f.Layer == PlanLayer.ListenV6;
                 bool accept = f.Layer == PlanLayer.RecvAcceptV4 || f.Layer == PlanLayer.RecvAcceptV6;
-                if (!hasApp && !(hasProtectedPort && (listen || (accept && hasTcp))))
+                bool bind = f.Layer == PlanLayer.BindV4 || f.Layer == PlanLayer.BindV6;
+                if (!hasApp && !(hasProtectedPort && (listen || (accept && hasTcp))) &&
+                    !(plan.ProtectSystemDns && hasDnsPort && (bind || accept) && f.Action == PlanAction.Block))
                     throw new InvalidOperationException("Unscoped filter: " + f.Name);
                 if (f.Action == PlanAction.Permit && !hasApp) throw new InvalidOperationException("Permit without identity: " + f.Name);
             }
@@ -251,6 +283,7 @@ namespace MihomoAppGuard
         public int LocalPort;
         public int Protocol;
         public bool Loopback;
+        public bool DnsClient;
     }
 
     public enum SimVerdict { NoMatch, Permit, Block }
@@ -279,7 +312,9 @@ namespace MihomoAppGuard
             {
                 switch (c.Field)
                 {
-                    case PlanField.AppId: if (req.IdentitySlot != c.IdentitySlot) return false; break;
+                    case PlanField.AppId:
+                    case PlanField.PackageSid: if (req.IdentitySlot != c.IdentitySlot) return false; break;
+                    case PlanField.DnsClient: if (!req.DnsClient) return false; break;
                     case PlanField.LoopbackFlag: if (!req.Loopback) return false; break;
                     case PlanField.Protocol: if (req.Protocol != c.Number) return false; break;
                     case PlanField.RemotePort: if (req.RemotePort != c.Number) return false; break;

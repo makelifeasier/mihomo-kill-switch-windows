@@ -67,7 +67,7 @@ $appStatusText.Text = T '正在读取状态…' 'Reading status...'
 $appStatusCard.Controls.Add($appStatusText)
 
 $appEditCard = [Windows.Forms.Panel]::new()
-$appEditCard.SetBounds(14, 176, 520, 470)
+$appEditCard.SetBounds(14, 176, 520, 500)
 Set-CardChrome $appEditCard
 $appPanel.Controls.Add($appEditCard)
 
@@ -97,6 +97,11 @@ $appAddBtn.SetBounds(404, 96, 100, 28)
 $appAddBtn.Text = T '添加程序…' 'Add app...'
 Set-SecondaryButtonStyle $appAddBtn
 $appEditCard.Controls.Add($appAddBtn)
+
+$appAddMenu = [Windows.Forms.ContextMenuStrip]::new()
+$appAddExeItem = $appAddMenu.Items.Add((T '选择 Win32 可执行文件…' 'Choose Win32 executable...'))
+$appAddChatGptItem = $appAddMenu.Items.Add('ChatGPT (MSIX)')
+$appAddClaudeItem = $appAddMenu.Items.Add('Claude (MSIX)')
 
 $appAddHelperBtn = [Windows.Forms.Button]::new()
 $appAddHelperBtn.SetBounds(404, 128, 100, 28)
@@ -129,26 +134,31 @@ $appHopsBox = New-AppField (T '首跳（每行一个）' 'First hops (one per li
 $appObserverBox = New-AppField (T '出口观测 URL（可选）' 'Egress observer URL (optional)') 342 24
 $appExitBox = New-AppField (T '预期出口 IP（可选）' 'Expected exit IPs (optional)') 372 40
 
+$chkSystemDns = [Windows.Forms.CheckBox]::new()
+$chkSystemDns.SetBounds(14, 418, 490, 26)
+$chkSystemDns.Text = T '保护整机系统 DNS（代理故障时域名解析暂停）' 'Protect system DNS for all apps (lookups pause when the proxy fails)'
+$appEditCard.Controls.Add($chkSystemDns)
+
 $appApplyBtn = [Windows.Forms.Button]::new()
-$appApplyBtn.SetBounds(14, 424, 120, 32)
+$appApplyBtn.SetBounds(14, 452, 120, 32)
 $appApplyBtn.Text = T '应用' 'Apply'
 Set-SecondaryButtonStyle $appApplyBtn
 $appEditCard.Controls.Add($appApplyBtn)
 
 $appVerifyBtn = [Windows.Forms.Button]::new()
-$appVerifyBtn.SetBounds(142, 424, 120, 32)
+$appVerifyBtn.SetBounds(142, 452, 120, 32)
 $appVerifyBtn.Text = T '立即校验' 'Verify now'
 Set-SecondaryButtonStyle $appVerifyBtn
 $appEditCard.Controls.Add($appVerifyBtn)
 
 $appDisableBtn = [Windows.Forms.Button]::new()
-$appDisableBtn.SetBounds(270, 424, 120, 32)
+$appDisableBtn.SetBounds(270, 452, 120, 32)
 $appDisableBtn.Text = T '关闭应用保护' 'Disable'
 Set-SecondaryButtonStyle $appDisableBtn
 $appEditCard.Controls.Add($appDisableBtn)
 
 $appRefreshBtn = [Windows.Forms.Button]::new()
-$appRefreshBtn.SetBounds(398, 424, 106, 32)
+$appRefreshBtn.SetBounds(398, 452, 106, 32)
 $appRefreshBtn.Text = T '刷新状态' 'Refresh'
 Set-SecondaryButtonStyle $appRefreshBtn
 $appEditCard.Controls.Add($appRefreshBtn)
@@ -170,6 +180,7 @@ function Load-AppPolicyIntoUi {
         if ($null -eq $p) {
             $chkAppEnable.Checked = $false
             $chkAppHosting.Checked = $true
+            $chkSystemDns.Checked = $false
             $appPortBox.Text = '17890'
             $appProxyExeBox.Text = Join-Path $PSScriptRoot 'protected\mihomo-protected.exe'
             $appProxyCfgBox.Text = Join-Path $script:AppPolicyDir 'protected\config.yaml'
@@ -177,10 +188,15 @@ function Load-AppPolicyIntoUi {
         }
         $chkAppEnable.Checked = [bool]$p.Enabled
         $chkAppHosting.Checked = ($null -eq $p.ServiceHosting) -or [bool]$p.ServiceHosting
+        $chkSystemDns.Checked = [bool]$p.ProtectSystemDns
         foreach ($a in @($p.Applications)) {
             if ($null -eq $a) { continue }
-            $role = if ($a.Role -eq 'Helper') { 'Helper' } else { 'Application' }
-            [void]$appList.Items.Add("$role|$($a.Path)")
+            if ($a.PackageFamily) {
+                Add-AppPackageSelection $a.PackageFamily
+            } else {
+                $role = if ($a.Role -eq 'Helper') { 'Helper' } else { 'Application' }
+                [void]$appList.Items.Add("$role|$($a.Path)")
+            }
         }
         if ($p.ProtectedProxy) {
             $appProxyExeBox.Text = "$($p.ProtectedProxy.Executable)"
@@ -198,9 +214,16 @@ function Load-AppPolicyIntoUi {
 }
 
 function Build-AppPolicyFromUi {
+    if ($chkAppEnable.Checked -and $chkSystemDns.Checked -and !$chkAppHosting.Checked) {
+        throw (T '整机系统 DNS 保护需要系统服务托管。' 'System DNS protection requires service hosting.')
+    }
     $apps = @()
     foreach ($item in $appList.Items) {
         $parts = "$item".Split('|', 2)
+        if ($parts[0] -in @('ChatGPT (MSIX)', 'Claude (MSIX)')) {
+            $apps += [ordered]@{ PackageFamily = $parts[1]; Role = 'Application' }
+            continue
+        }
         $entry = [ordered]@{ Path = $parts[1]; Role = $parts[0] }
         if ($parts[0] -eq 'Helper') { $entry.SharedScopeAcknowledged = $true }
         $apps += $entry
@@ -214,6 +237,7 @@ function Build-AppPolicyFromUi {
         SchemaVersion  = 1
         Enabled        = $chkAppEnable.Checked
         ServiceHosting = $chkAppHosting.Checked
+        ProtectSystemDns = $chkSystemDns.Checked
         Applications   = $apps
         ProtectedProxy = [ordered]@{
             Executable = $appProxyExeBox.Text.Trim()
@@ -323,7 +347,15 @@ function Format-AppStatus($reply, [string]$fallback) {
         $lines += (T '程序身份已校验：' 'Application identity verified: ') + $(if ($s.IdentityVerified) { $yes } else { $no }) + "  ($verified/$total)"
         $lines += (T '代理监听已校验：' 'Proxy listener verified: ') + $(if ($s.ProxyListenerVerified) { $yes } else { $no }) + "  ($($s.Proxy.State); $($s.Proxy.Listener))"
         $lines += (T '首跳：' 'First hop: ') + "$($s.FirstHopCheck.Verdict)   " + (T '出口：' 'Egress: ') + "$($s.EgressCheck.Verdict)"
-        $lines += T 'DNS：不受应用规则保护（系统 DNS 客户端是独立身份）' 'DNS: not protected by application rules (the Windows DNS Client is a separate identity)'
+        if ($s.Dns -like 'SYSTEM_DNS_RESTRICTED:*') {
+            $lines += T '整机系统 DNS：已限制到专用解析器' 'System DNS: restricted to the dedicated resolver'
+        } elseif ($s.Dns -like 'SYSTEM_DNS_CLOSED:*') {
+            $lines += T '整机系统 DNS：规则保持，专用解析器未就绪' 'System DNS: rules active, dedicated resolver unavailable'
+        } elseif ($s.Dns -like 'SYSTEM_DNS_UNVERIFIED:*') {
+            $lines += T '整机系统 DNS：规则未确认' 'System DNS: rules unverified'
+        } else {
+            $lines += T '系统 DNS 保护未开启' 'System DNS protection is off'
+        }
     }
     if ($s.LastError) { $lines += (T '最近错误：' 'Last error: ') + "$($s.LastError)" }
     return ($lines -join "`r`n")
@@ -368,7 +400,20 @@ function Stop-AppSessionHost {
     $appState.SessionHost = $null
 }
 
-$appAddBtn.Add_Click({
+function Add-AppPackageSelection([string]$family) {
+    $label = switch ($family) {
+        'OpenAI.Codex_2p2nqsd0c76g0' { 'ChatGPT (MSIX)' }
+        'Claude_pzs8sxrjxfjjc' { 'Claude (MSIX)' }
+        default { throw "Unsupported MSIX package family: $family" }
+    }
+    $item = "$label|$family"
+    if (!$appList.Items.Contains($item)) { [void]$appList.Items.Add($item) }
+}
+
+$appAddBtn.Add_Click({ $appAddMenu.Show($appAddBtn, [Drawing.Point]::new(0, $appAddBtn.Height)) })
+$appAddChatGptItem.Add_Click({ Add-AppPackageSelection 'OpenAI.Codex_2p2nqsd0c76g0' })
+$appAddClaudeItem.Add_Click({ Add-AppPackageSelection 'Claude_pzs8sxrjxfjjc' })
+$appAddExeItem.Add_Click({
     $dlg = [Windows.Forms.OpenFileDialog]::new()
     $dlg.Filter = 'Programs (*.exe)|*.exe'
     try { if ($dlg.ShowDialog($form) -eq 'OK') { [void]$appList.Items.Add("Application|$($dlg.FileName)") } } finally { $dlg.Dispose() }
