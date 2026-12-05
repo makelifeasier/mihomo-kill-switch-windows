@@ -10,6 +10,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.ServiceProcess;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -417,6 +418,7 @@ namespace MihomoKillSwitchSetup
             bool hadExistingDir = Directory.Exists(targetDir);
             bool keepBackup = false;
             bool serviceWasStopped = false;
+            bool serviceWasOwned = false;
 
             try
             {
@@ -456,6 +458,7 @@ namespace MihomoKillSwitchSetup
                 {
                     Program.StopRunningTrayForInstallDir(targetDir);
                     // Upgrade: stopping the service leaves persistent application rules in place (fail closed).
+                    serviceWasOwned = Program.AppGuardServiceOwnedBy(targetDir);
                     serviceWasStopped = Program.StopAppGuardService(targetDir);
                     // Session hosts and protected proxies hold image files open; they exit with the tray but asynchronously.
                     Program.StopProductProcesses(targetDir);
@@ -512,21 +515,31 @@ namespace MihomoKillSwitchSetup
                 }
                 catch (Exception installEx)
                 {
-                    bool rollbackFilesOk = true;
-                    // Restore the previous service state so protected programs are not left without their proxy.
-                    if (serviceWasStopped) { string so; Program.RunSc("start " + Program.AppGuardServiceName, out so); }
-                    if (hadExistingDir && backedUpFiles.Count > 0)
+                    var rollbackFailures = new List<string>();
+                    // The failed candidate may have started. Stop it before restoring the old executable.
+                    if (serviceWasOwned)
+                    {
+                        try { Program.StopAppGuardService(targetDir); }
+                        catch (Exception ex) { rollbackFailures.Add(ex.Message); }
+                    }
+                    if (hadExistingDir && rollbackFailures.Count == 0)
                     {
                         foreach (string nm in backedUpFiles)
                         {
                             try { File.Copy(Path.Combine(backupDir, nm), Path.Combine(targetDir, nm), true); }
-                            catch { rollbackFilesOk = false; }
+                            catch (Exception ex) { rollbackFailures.Add(nm + ": " + ex.Message); }
                         }
                     }
-                    if (!rollbackFilesOk)
+                    if (serviceWasStopped && rollbackFailures.Count == 0)
+                    {
+                        try { Program.StartAppGuardService(); }
+                        catch (Exception ex) { rollbackFailures.Add(ex.Message); }
+                    }
+                    if (rollbackFailures.Count > 0)
                     {
                         keepBackup = true;
-                        throw new InvalidOperationException(installEx.Message + " (Rollback incomplete; backup preserved at: " + backupDir + ")", installEx);
+                        throw new InvalidOperationException(installEx.Message + " (Rollback incomplete; backup preserved at: " +
+                            backupDir + ". " + string.Join(" ", rollbackFailures.ToArray()) + ")", installEx);
                     }
                     throw;
                 }
@@ -721,41 +734,29 @@ namespace MihomoKillSwitchSetup
             }
         }
 
-        private static bool AppGuardServiceOwnedBy(string installDir)
+        internal static bool AppGuardServiceOwnedBy(string installDir)
         {
             string expected = "\"" + Path.Combine(installDir, AppGuardExeName) + "\"";
-            using (RegistryKey service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services" + AppGuardServiceName))
+            using (RegistryKey service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + AppGuardServiceName))
             {
                 string image = service == null ? null : service.GetValue("ImagePath") as string;
                 return string.Equals(image, expected, StringComparison.OrdinalIgnoreCase);
             }
         }
 
-        private static bool WaitForServiceStopped(int timeoutMs)
-        {
-            var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < timeoutMs)
-            {
-                string q;
-                if (RunSc("query " + AppGuardServiceName, out q) != 0) return true;
-                if (q.IndexOf("STOPPED", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-                System.Threading.Thread.Sleep(500);
-            }
-            return false;
-        }
-
-        /// <summary>Stops the product service if it belongs to this install. Rules stay; protected apps fail closed meanwhile.</summary>
-        /// <returns>True when a running service owned by this install was stopped.</returns>
+        /// <summary>Stops the product service if it belongs to this install. Rules stay in place.</summary>
+        /// <returns>True when a service that was running or stopping reached Stopped.</returns>
         internal static bool StopAppGuardService(string installDir)
         {
             if (!AppGuardServiceOwnedBy(installDir)) return false;
-            string q;
-            if (RunSc("query " + AppGuardServiceName, out q) == 0 && q.IndexOf("STOPPED", StringComparison.OrdinalIgnoreCase) >= 0) return false;
-            string o;
-            RunSc("stop " + AppGuardServiceName, out o);
-            if (!WaitForServiceStopped(30000))
-                throw new InvalidOperationException("Could not stop the " + AppGuardServiceName + " service for the upgrade.");
-            return true;
+            using (var service = new ServiceController(AppGuardServiceName))
+            {
+                ServiceControllerStatus status = service.Status;
+                if (status == ServiceControllerStatus.Stopped) return false;
+                if (status != ServiceControllerStatus.StopPending) service.Stop();
+                service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+                return true;
+            }
         }
 
         internal static void RegisterAppGuardService(string exePath)
@@ -773,19 +774,40 @@ namespace MihomoKillSwitchSetup
             // Restart after a crash; a crash never removes rules.
             RunSc("failure " + AppGuardServiceName + " reset= 86400 actions= restart/5000/restart/5000/restart/30000", out o);
             RunSc("failureflag " + AppGuardServiceName + " 1", out o);
-            rc = RunSc("start " + AppGuardServiceName, out o);
-            if (rc != 0 && o.IndexOf("1056", StringComparison.Ordinal) < 0)
-                throw new InvalidOperationException("Service start failed: " + o.Trim());
+            StartAppGuardService();
+        }
+
+        internal static void StartAppGuardService()
+        {
+            using (var service = new ServiceController(AppGuardServiceName))
+            {
+                ServiceControllerStatus status = service.Status;
+                if (status == ServiceControllerStatus.Running) return;
+                if (status != ServiceControllerStatus.StartPending) service.Start();
+
+                var watch = Stopwatch.StartNew();
+                while (watch.Elapsed < TimeSpan.FromSeconds(20))
+                {
+                    service.Refresh();
+                    status = service.Status;
+                    if (status == ServiceControllerStatus.Running) return;
+                    if (status == ServiceControllerStatus.Stopped)
+                        throw new InvalidOperationException(AppGuardServiceName + " stopped during startup.");
+                    System.Threading.Thread.Sleep(250);
+                }
+                throw new InvalidOperationException(AppGuardServiceName + " did not reach Running.");
+            }
         }
 
         /// <summary>Returns null on success, or a failure line. Only touches the service if it points into installDir.</summary>
         internal static string RemoveAppGuardService(string installDir)
         {
             if (!AppGuardServiceOwnedBy(installDir)) return null;
-            string o;
-            RunSc("stop " + AppGuardServiceName, out o);
-            if (!WaitForServiceStopped(30000)) return "Service: " + AppGuardServiceName + " did not stop";
-            if (RunSc("delete " + AppGuardServiceName, out o) != 0) return "Service: " + AppGuardServiceName + " (" + o.Trim() + ")";
+            try { StopAppGuardService(installDir); }
+            catch (Exception ex) { return "Service: " + AppGuardServiceName + " (" + ex.Message + ")"; }
+            string output;
+            if (RunSc("delete " + AppGuardServiceName, out output) != 0)
+                return "Service: " + AppGuardServiceName + " (" + output.Trim() + ")";
             return null;
         }
 
