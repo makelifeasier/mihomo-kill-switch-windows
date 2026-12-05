@@ -321,7 +321,7 @@ function Format-AppStatus($reply, [string]$fallback) {
         $verified = @($s.Identities | Where-Object { $_.Verified }).Count
         $total = @($s.Identities).Count
         $lines += (T '程序身份已校验：' 'Application identity verified: ') + $(if ($s.IdentityVerified) { $yes } else { $no }) + "  ($verified/$total)"
-        $lines += (T '代理路径已校验：' 'Proxy path verified: ') + $(if ($s.ProxyPathVerified) { $yes } else { $no }) + "  ($($s.Proxy.State); $($s.Proxy.Listener))"
+        $lines += (T '代理监听已校验：' 'Proxy listener verified: ') + $(if ($s.ProxyListenerVerified) { $yes } else { $no }) + "  ($($s.Proxy.State); $($s.Proxy.Listener))"
         $lines += (T '首跳：' 'First hop: ') + "$($s.FirstHopCheck.Verdict)   " + (T '出口：' 'Egress: ') + "$($s.EgressCheck.Verdict)"
         $lines += T 'DNS：不受应用规则保护（系统 DNS 客户端是独立身份）' 'DNS: not protected by application rules (the Windows DNS Client is a separate identity)'
     }

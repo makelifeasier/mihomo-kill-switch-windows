@@ -99,7 +99,8 @@ namespace MihomoAppGuard
                             var ssl = new SslStream(raw, false);
                             ssl.ReadTimeout = timeoutMs;
                             ssl.WriteTimeout = timeoutMs;
-                            ssl.AuthenticateAsClient(observer.Host);
+                            // The csc-built executable can inherit old .NET Framework protocol defaults.
+                            ssl.AuthenticateAsClient(observer.Host, null, System.Security.Authentication.SslProtocols.Tls12, false);
                             secure = ssl;
                         }
                     }

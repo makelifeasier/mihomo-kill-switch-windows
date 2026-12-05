@@ -125,6 +125,8 @@ namespace MihomoAppGuard
         private DateTime nextInspectUtc = DateTime.MinValue;
         private Timer timer;
         private int ticking;
+        private int firstHopPid;
+        private int egressPid;
 
         public AppGuardEngine(Hosting hosting, IRuleExecutor executor, IPolicyStore store, ISocketTable sockets,
             ProxySupervisor supervisor, EngineOptions options)
@@ -370,6 +372,7 @@ namespace MihomoAppGuard
                 lastError = ""; inconsistent = false; lastAppliedUtc = DateTime.UtcNow; warnings = newWarnings;
                 firstHop = new CheckTracker { Name = "FirstHop" };
                 egress = new CheckTracker { Name = "Egress" };
+                firstHopPid = egressPid = 0;
                 if (supervisor.LintWarnings != null) warnings.AddRange(supervisor.LintWarnings);
             }
             nextFirstHopUtc = DateTime.UtcNow.AddSeconds(10);
@@ -448,9 +451,14 @@ namespace MihomoAppGuard
             AppPolicy p; RulePlan plan;
             lock (stateGate) { p = effective; plan = effectivePlan; }
             if (!p.Enabled || p.ProtectedProxy == null || plan == null) return;
-            FirstHopResult r = SocketClassifier.CheckFirstHop(sockets.Snapshot(), supervisor.Pid, p.ProtectedProxy.FirstHops);
-            lock (stateGate) if (ReferenceEquals(plan, effectivePlan))
+            int pid = supervisor.Pid;
+            FirstHopResult r = SocketClassifier.CheckFirstHop(sockets.Snapshot(), pid, p.ProtectedProxy.FirstHops);
+            lock (stateGate)
+            {
+                if (!ReferenceEquals(plan, effectivePlan)) return;
+                firstHopPid = pid;
                 firstHop.Record(r.Verdict.ToString(), r.Verdict == FirstHopVerdict.Match, r.Detail, null);
+            }
         }
 
         public void RunEgressCheck()
@@ -481,6 +489,7 @@ namespace MihomoAppGuard
             lock (stateGate)
             {
                 if (!ReferenceEquals(plan, effectivePlan)) return;
+                egressPid = listenerStillTrusted ? pid : 0;
                 if (listenerStillTrusted)
                     egress.Record(r.Verdict.ToString(), r.Verdict == EgressVerdict.Match, r.Detail, r.ObservedTag);
                 else egress.Record("ProxyUnavailable", false, "The protected listener or policy changed during verification.", null);
@@ -580,7 +589,8 @@ namespace MihomoAppGuard
             s["Identities"] = identities.ToArray();
 
             var proxy = new Dictionary<string, object>();
-            bool pathVerified = false;
+            bool listenerVerified = false;
+            int proxyPid = supervisor.Pid;
             if (p.Enabled && p.ProtectedProxy != null && plan != null)
             {
                 proxy["Port"] = p.ProtectedProxy.Port;
@@ -596,14 +606,20 @@ namespace MihomoAppGuard
                 {
                     ListenerResult lr = SocketClassifier.CheckListener(sockets.Snapshot(), p.ProtectedProxy.Port, p.ProtectedProxy.Executable, sockets.ImageOf);
                     proxy["Listener"] = lr.Verdict.ToString();
-                    pathVerified = rulesState == "Active" && allVerified && TrustedListener(p.ProtectedProxy, supervisor.Pid);
+                    listenerVerified = rulesState == "Active" && allVerified && TrustedListener(p.ProtectedProxy, proxyPid);
                 }
                 catch (Exception ex) { proxy["Listener"] = "Unknown: " + ex.Message; }
             }
-            s["ProxyPathVerified"] = pathVerified;
+            s["ProxyListenerVerified"] = listenerVerified;
             s["Proxy"] = proxy;
-            s["FirstHopCheck"] = TrackerStatus(firstHop);
-            s["EgressCheck"] = TrackerStatus(egress);
+            lock (stateGate)
+            {
+                s["ProxyPathVerified"] = listenerVerified && ReferenceEquals(plan, effectivePlan) &&
+                    firstHopPid == proxyPid && egressPid == proxyPid &&
+                    firstHop.LastVerdict == "Match" && egress.LastVerdict == "Match";
+                s["FirstHopCheck"] = TrackerStatus(firstHop);
+                s["EgressCheck"] = TrackerStatus(egress);
+            }
 
             if (plan != null)
             {

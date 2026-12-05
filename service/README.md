@@ -103,8 +103,9 @@ A shared Mihomo instance (for example Clash Verge's core) is never accepted as t
 
 ## Status
 
-`RulesActive`, `IdentityVerified` and `ProxyPathVerified` are separate fields. First-hop and egress checks are
-reported separately again, with verdicts `Match`, `Mismatch`, `MissingExpectation`, `NoActiveUpstream`,
+`RulesActive`, `IdentityVerified` and `ProxyListenerVerified` describe local state. `ProxyPathVerified`
+requires a trusted listener and matching last checks for the current proxy process and policy. First-hop
+and egress checks are also reported separately, with verdicts `Match`, `Mismatch`, `MissingExpectation`, `NoActiveUpstream`,
 `NotObservable`, `ProxyUnavailable`, `ProxyRefused`, `Timeout`, `TlsFailure`, `HttpError`, `Malformed`,
 and `DRIFT`/`RECOVERED` events. An exit-IP match is an address match only; it does not establish route
 attribution or address type. Observed addresses are never logged; a per-run keyed tag is shown instead.
