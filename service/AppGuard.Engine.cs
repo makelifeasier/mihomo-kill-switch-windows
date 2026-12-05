@@ -704,6 +704,7 @@ namespace MihomoAppGuard
             }
             s["IdentityVerified"] = allVerified;
             s["Identities"] = identities.ToArray();
+            if (includesPackages) s["NativeIceAddressPrivacy"] = "APP_CONTROLLED";
 
             var proxy = new Dictionary<string, object>();
             bool listenerVerified = false;

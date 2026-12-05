@@ -356,6 +356,9 @@ function Format-AppStatus($reply, [string]$fallback) {
         } else {
             $lines += T '系统 DNS 保护未开启' 'System DNS protection is off'
         }
+        if ($s.NativeIceAddressPrivacy -eq 'APP_CONTROLLED') {
+            $lines += T 'WebRTC 候选地址由应用控制' 'The app controls its WebRTC candidate addresses'
+        }
     }
     if ($s.LastError) { $lines += (T '最近错误：' 'Last error: ') + "$($s.LastError)" }
     return ($lines -join "`r`n")

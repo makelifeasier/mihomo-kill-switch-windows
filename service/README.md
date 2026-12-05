@@ -103,8 +103,7 @@ A shared Mihomo instance (for example Clash Verge's core) is never accepted as t
   SID, and the existing live socket audit measures Win32 paths only.
   For a fresh protected desktop launch, close the existing app and run from a normal
   desktop PowerShell window. The command checks the selected package rule and the supervised
-  proxy listener before requesting activation with a per-launch HTTP proxy and Chromium
-  WebRTC policy. Windows system proxy settings are left untouched.
+  proxy listener before requesting activation with a per-launch HTTP proxy.
 
   ```powershell
   .\MihomoAppGuard.exe --launch-protected-package OpenAI.Codex_2p2nqsd0c76g0
@@ -112,9 +111,12 @@ A shared Mihomo instance (for example Clash Verge's core) is never accepted as t
   ```
 
   Add `--session` if session hosting is active. The WFP rules block direct application TCP
-  and UDP independently of the launch flags. The WebRTC flag requests Chromium's
-  `disable_non_proxied_udp` behavior. The product does not inspect the ICE candidates that
-  the desktop apps may send inside allowed encrypted connections.
+  and UDP. `NativeIceAddressPrivacy = APP_CONTROLLED` scopes this guarantee to sockets.
+  ICE candidate addresses and SDP are controlled by the client and can be sent inside
+  allowed encrypted connections. In a guest test, the current ChatGPT renderer generated
+  literal local IPv4 and IPv6 candidates with the WFP rules active. Chromium command-line
+  switches did not suppress those candidates. Claude's packaged build did not expose a
+  remote diagnostic endpoint. Candidate privacy requires support from the client or its runtime.
 * Browsers: selecting `chrome.exe`/`msedge.exe` covers every profile and tab of that installation, because
   their network service runs in the same image. A single profile cannot be selected.
 * A missing executable keeps its rules (they match the path if the file returns); status reports it. If startup

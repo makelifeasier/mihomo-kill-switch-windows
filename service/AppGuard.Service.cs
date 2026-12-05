@@ -206,15 +206,14 @@ namespace MihomoAppGuard
             }
             finally { foreach (Process candidate in candidates) candidate.Dispose(); }
 
-            string arguments = "--proxy-server=http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) +
-                " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+            string arguments = "--proxy-server=http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture);
             var clsid = new Guid("45ba127d-10a8-46ea-8ab7-56ea9078943c");
             var activation = (IApplicationActivationManager)Activator.CreateInstance(Type.GetTypeFromCLSID(clsid, true));
             try
             {
                 uint pid;
                 Marshal.ThrowExceptionForHR(activation.ActivateApplication(family + (chatgpt ? "!App" : "!Claude"), arguments, 0, out pid));
-                Console.WriteLine("App launch requested with the dedicated proxy and WebRTC policy.");
+                Console.WriteLine("App launch requested with the dedicated proxy. ICE candidate addresses are controlled by the application.");
             }
             finally { Marshal.ReleaseComObject(activation); }
             return 0;
