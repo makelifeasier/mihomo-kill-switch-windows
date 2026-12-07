@@ -95,6 +95,8 @@ namespace MihomoAppGuard
         public Func<string, string> UntrustedExecutor = FileTrust.UntrustedExecutor;
         public Func<RulePlan, IList<byte[]>, bool> HandoverPlanInstalled;
         public Action<bool> ConfigureSystemDns;
+        internal Action<string, bool> ConfigurePackageTag;
+        internal Action CleanupUnusedPackageTags;
         public Func<int, int, Uri, EgressObserver> ObserverFactory = delegate(int port, int timeout, Uri uri) { return new EgressObserver(port, uri, timeout, null); };
         public int EgressTimeoutMs = 15000;
     }
@@ -209,7 +211,7 @@ namespace MihomoAppGuard
             List<byte[]> ids = null;
             try
             {
-                plan = RulePlanner.Build(stored, hosting);
+                plan = RulePlanner.Build(stored, hosting, options.ConfigurePackageTag != null);
                 InstalledState st = executor.Inspect(plan);
                 var adopted = new List<byte[]>();
                 for (int i = 0; i < plan.Identities.Count; i++)
@@ -334,7 +336,7 @@ namespace MihomoAppGuard
             if (hosting == Hosting.Persistent && !next.ServiceHosting)
             {
                 // Handover to a tray-hosted session: never drop persistent rules until session rules exist.
-                RulePlan sessionPlan = RulePlanner.Build(next, Hosting.Session);
+                RulePlan sessionPlan = RulePlanner.Build(next, Hosting.Session, options.ConfigurePackageTag != null);
                 if (options.HandoverPlanInstalled == null || !options.HandoverPlanInstalled(sessionPlan, ids))
                     throw new PolicyException("The session host has not installed this complete policy; persistent rules were kept.");
                 bool hadSystemDns = effectivePlan != null && effectivePlan.ProtectSystemDns;
@@ -362,7 +364,7 @@ namespace MihomoAppGuard
                 return;
             }
 
-            RulePlan plan = RulePlanner.Build(next, hosting);
+            RulePlan plan = RulePlanner.Build(next, hosting, options.ConfigurePackageTag != null);
             RulePlanner.AssertInvariants(plan);
 
             RulePlan previousPlan; List<byte[]> previousIds;
@@ -394,6 +396,9 @@ namespace MihomoAppGuard
                     executor.Replace(plan, ids);
                     rulesReplaced = true;
                 }
+                if (options.ConfigurePackageTag != null)
+                    foreach (SelectedIdentity app in next.Applications)
+                        if (app.PackageFamily != null) options.ConfigurePackageTag(app.PackageFamily, true);
                 if (next.ProtectSystemDns)
                 {
                     routeChanged = true;
@@ -484,6 +489,15 @@ namespace MihomoAppGuard
                 effective = next; effectivePlan = null; effectiveAppIds = null;
                 dnsRouteVerified = false;
                 lastError = ""; inconsistent = false; lastAppliedUtc = DateTime.UtcNow;
+            }
+            if (options.CleanupUnusedPackageTags != null)
+            {
+                try { options.CleanupUnusedPackageTags(); }
+                catch (Exception ex)
+                {
+                    SetError("Protection is disabled, but package tag cleanup failed: " + ex.Message);
+                    throw;
+                }
             }
             SetEvent("Application protection disabled by an administrator.");
         }

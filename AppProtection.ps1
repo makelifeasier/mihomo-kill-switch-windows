@@ -1,4 +1,4 @@
-# Application Protection page for the tray. Dot-sourced by Tray.ps1 after the main controls exist.
+﻿# Application Protection page for the tray. Dot-sourced by Tray.ps1 after the main controls exist.
 # All rule changes go through MihomoAppGuard.exe (the single writer); this file never touches WFP.
 
 $script:AppGuardExe = Join-Path $PSScriptRoot 'MihomoAppGuard.exe'

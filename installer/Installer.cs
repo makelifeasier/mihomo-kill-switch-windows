@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -13,6 +13,7 @@ using System.Security.Principal;
 using System.ServiceProcess;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
 namespace MihomoKillSwitchSetup
@@ -409,19 +410,26 @@ namespace MihomoKillSwitchSetup
         private static void PerformInstall(string rawTargetDir, bool desktopShortcut, bool startMenuShortcut)
         {
             string targetDir = ValidateProtectedTarget(rawTargetDir);
+            Program.CheckAppGuardServiceLocation(targetDir);
             string tag = Guid.NewGuid().ToString("N").Substring(0, 8);
             string stagingDir = targetDir + ".staging-" + tag;
             string backupDir = targetDir + ".backup-" + tag;
-            Directory.CreateDirectory(stagingDir);
             List<string> installedFiles = new List<string>();
-            List<string> backedUpFiles = new List<string>();
+            var backedUpFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var changedFiles = new List<string>();
+            var undoPublication = new Stack<Action>();
             bool hadExistingDir = Directory.Exists(targetDir);
+            string originalAccess = hadExistingDir ? Directory.GetAccessControl(targetDir, AccessControlSections.Access)
+                .GetSecurityDescriptorSddlForm(AccessControlSections.Access) : null;
+            bool accessChanged = false;
             bool keepBackup = false;
             bool serviceWasStopped = false;
             bool serviceWasOwned = false;
+            bool registrationAttempted = false;
 
             try
             {
+                Directory.CreateDirectory(stagingDir);
                 using (Stream zipStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
                 {
                     if (zipStream == null) throw new InvalidOperationException("Missing embedded payload.");
@@ -453,6 +461,7 @@ namespace MihomoKillSwitchSetup
 
                 // Recheck after staging and immediately before any change to the existing tray.
                 Program.CheckProtectionOffBeforeInstall();
+                Program.CheckAppGuardServiceLocation(targetDir);
 
                 try
                 {
@@ -463,21 +472,31 @@ namespace MihomoKillSwitchSetup
                     // Session hosts and protected proxies hold image files open; they exit with the tray but asynchronously.
                     Program.StopProductProcesses(targetDir);
                     Directory.CreateDirectory(targetDir);
+                    accessChanged = true;
                     ApplyProtectedAcl(targetDir);
 
                     foreach (string name in installedFiles)
                     {
+                        changedFiles.Add(name);
                         File.Copy(Path.Combine(stagingDir, name), Path.Combine(targetDir, name), true);
                     }
 
                     string selfPath = Assembly.GetExecutingAssembly().Location;
                     string uninstallExe = Path.Combine(targetDir, "Uninstall.exe");
+                    changedFiles.Add("Uninstall.exe");
                     File.Copy(selfPath, uninstallExe, true);
                     installedFiles.Add("Uninstall.exe");
                     installedFiles.Add("install-manifest.txt");
 
                     string manifestPath = Path.Combine(targetDir, "install-manifest.txt");
+                    changedFiles.Add("install-manifest.txt");
                     File.WriteAllLines(manifestPath, installedFiles.ToArray());
+
+                    if (installedFiles.Contains(Program.AppGuardExeName))
+                    {
+                        registrationAttempted = true;
+                        Program.RegisterAppGuardService(Path.Combine(targetDir, Program.AppGuardExeName));
+                    }
 
                     string trayEntry = Path.Combine(targetDir, "TrayEntry.ps1");
                     string icoPath = Path.Combine(targetDir, "MihomoGuard.ico");
@@ -486,17 +505,25 @@ namespace MihomoKillSwitchSetup
                     if (desktopShortcut)
                     {
                         string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), L10n.AppTitle + ".lnk");
+                        SaveShortcutForRollback(lnk, undoPublication);
                         CreateShortcut(lnk, Program.SystemPsExe, psArgs, targetDir, icoPath, true);
                     }
 
                     if (startMenuShortcut)
                     {
                         string smDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Mihomo Kill Switch");
+                        if (!Directory.Exists(smDir))
+                            undoPublication.Push(() => RemoveEmptyDirectory(smDir));
                         Directory.CreateDirectory(smDir);
-                        CreateShortcut(Path.Combine(smDir, L10n.AppTitle + ".lnk"), Program.SystemPsExe, psArgs, targetDir, icoPath, true);
-                        CreateShortcut(Path.Combine(smDir, L10n.UninstallTitle + ".lnk"), uninstallExe, "--uninstall", targetDir, icoPath, true);
+                        string startLink = Path.Combine(smDir, L10n.AppTitle + ".lnk");
+                        string uninstallLink = Path.Combine(smDir, L10n.UninstallTitle + ".lnk");
+                        SaveShortcutForRollback(startLink, undoPublication);
+                        CreateShortcut(startLink, Program.SystemPsExe, psArgs, targetDir, icoPath, true);
+                        SaveShortcutForRollback(uninstallLink, undoPublication);
+                        CreateShortcut(uninstallLink, uninstallExe, "--uninstall", targetDir, icoPath, true);
                     }
 
+                    SaveReceiptForRollback(undoPublication);
                     using (RegistryKey key = Registry.LocalMachine.CreateSubKey(Program.UninstallRegPath))
                     {
                         key.SetValue("DisplayName", L10n.AppTitle);
@@ -509,25 +536,52 @@ namespace MihomoKillSwitchSetup
                         key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                         if (installedFiles.Contains(Program.AppGuardExeName)) key.SetValue("AppGuardService", Program.AppGuardServiceName);
                     }
-                    if (installedFiles.Contains(Program.AppGuardExeName))
-                        Program.RegisterAppGuardService(Path.Combine(targetDir, Program.AppGuardExeName));
-                    // The service locks %ProgramData%\MihomoKillSwitch (owner Administrators, admin-only DACL) when it starts.
                 }
                 catch (Exception installEx)
                 {
                     var rollbackFailures = new List<string>();
                     // The failed candidate may have started. Stop it before restoring the old executable.
-                    if (serviceWasOwned)
+                    if (serviceWasOwned && registrationAttempted)
                     {
                         try { Program.StopAppGuardService(targetDir); }
                         catch (Exception ex) { rollbackFailures.Add(ex.Message); }
                     }
-                    if (hadExistingDir && rollbackFailures.Count == 0)
+                    else if (registrationAttempted)
                     {
-                        foreach (string nm in backedUpFiles)
+                        try
                         {
-                            try { File.Copy(Path.Combine(backupDir, nm), Path.Combine(targetDir, nm), true); }
+                            string failure = Program.RemoveAppGuardService(targetDir);
+                            if (failure != null) rollbackFailures.Add(failure);
+                        }
+                        catch (Exception ex) { rollbackFailures.Add(ex.Message); }
+                    }
+                    if (rollbackFailures.Count == 0)
+                    {
+                        foreach (string nm in changedFiles)
+                        {
+                            try
+                            {
+                                string path = Path.Combine(targetDir, nm);
+                                if (backedUpFiles.Contains(nm)) File.Copy(Path.Combine(backupDir, nm), path, true);
+                                else File.Delete(path);
+                            }
                             catch (Exception ex) { rollbackFailures.Add(nm + ": " + ex.Message); }
+                        }
+                        try
+                        {
+                            if (accessChanged && originalAccess != null)
+                            {
+                                var restoredAccess = new DirectorySecurity();
+                                restoredAccess.SetSecurityDescriptorSddlForm(originalAccess, AccessControlSections.Access);
+                                Directory.SetAccessControl(targetDir, restoredAccess);
+                            }
+                            if (!hadExistingDir) RemoveEmptyDirectory(targetDir);
+                        }
+                        catch (Exception ex) { rollbackFailures.Add(ex.Message); }
+                        foreach (Action undo in undoPublication)
+                        {
+                            try { undo(); }
+                            catch (Exception ex) { rollbackFailures.Add(ex.Message); }
                         }
                     }
                     if (serviceWasStopped && rollbackFailures.Count == 0)
@@ -538,8 +592,9 @@ namespace MihomoKillSwitchSetup
                     if (rollbackFailures.Count > 0)
                     {
                         keepBackup = true;
-                        throw new InvalidOperationException(installEx.Message + " (Rollback incomplete; backup preserved at: " +
-                            backupDir + ". " + string.Join(" ", rollbackFailures.ToArray()) + ")", installEx);
+                        string backup = Directory.Exists(backupDir) ? " Backup preserved at: " + backupDir + "." : "";
+                        throw new InvalidOperationException(installEx.Message + " (Rollback incomplete." + backup + " " +
+                            string.Join(" ", rollbackFailures.ToArray()) + ")", installEx);
                     }
                     throw;
                 }
@@ -550,6 +605,43 @@ namespace MihomoKillSwitchSetup
                 if (!keepBackup)
                 {
                     try { if (Directory.Exists(backupDir)) Directory.Delete(backupDir, true); } catch { }
+                }
+            }
+        }
+
+        private static void RemoveEmptyDirectory(string path)
+        {
+            if (Directory.Exists(path) && Directory.GetFileSystemEntries(path).Length == 0)
+                Directory.Delete(path);
+        }
+
+        private static void SaveShortcutForRollback(string path, Stack<Action> undo)
+        {
+            byte[] previous = File.Exists(path) ? File.ReadAllBytes(path) : null;
+            undo.Push(() => { if (previous == null) File.Delete(path); else File.WriteAllBytes(path, previous); });
+        }
+
+        private static void SaveReceiptForRollback(Stack<Action> undo)
+        {
+            using (RegistryKey previous = Registry.LocalMachine.OpenSubKey(Program.UninstallRegPath))
+            {
+                if (previous == null)
+                {
+                    undo.Push(() => Registry.LocalMachine.DeleteSubKey(Program.UninstallRegPath, false));
+                    return;
+                }
+                foreach (string name in new[] { "DisplayName", "DisplayVersion", "Publisher", "InstallLocation", "DisplayIcon",
+                    "UninstallString", "NoModify", "NoRepair", "AppGuardService" })
+                {
+                    object value = previous.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    RegistryValueKind kind = value == null ? RegistryValueKind.Unknown : previous.GetValueKind(name);
+                    undo.Push(() => {
+                        using (RegistryKey receipt = Registry.LocalMachine.OpenSubKey(Program.UninstallRegPath, true))
+                        {
+                            if (value == null) receipt.DeleteValue(name, false);
+                            else receipt.SetValue(name, value, kind);
+                        }
+                    });
                 }
             }
         }
@@ -708,6 +800,55 @@ namespace MihomoKillSwitchSetup
             finally { FwpmEngineClose0(eng); }
         }
 
+        // These IDs are also used by the service's PackageTagPolicy. Check even when
+        // there are no WFP filters, since a failed cleanup may leave an App Control policy.
+        private static bool ReadPackageTagPoliciesPresent()
+        {
+            string ciTool = Path.Combine(Environment.SystemDirectory, "CiTool.exe");
+            if (!File.Exists(ciTool)) return false;
+            try
+            {
+                using (Process process = Process.Start(new ProcessStartInfo {
+                    FileName = ciTool, Arguments = "-lp -json", WorkingDirectory = Environment.SystemDirectory,
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true
+                }))
+                {
+                    if (process == null) throw new InvalidOperationException("Could not start CiTool.");
+                    var stdout = process.StandardOutput.ReadToEndAsync();
+                    var stderr = process.StandardError.ReadToEndAsync();
+                    if (!process.WaitForExit(20000))
+                    {
+                        try { process.Kill(); } catch (InvalidOperationException) { }
+                        throw new InvalidOperationException("CiTool did not return policy status in time.");
+                    }
+                    if (!Task.WaitAll(new Task[] { stdout, stderr }, 5000) || process.ExitCode != 0)
+                        throw new InvalidOperationException("CiTool could not list policies.");
+                    var reply = new JavaScriptSerializer().DeserializeObject(stdout.Result) as Dictionary<string, object>;
+                    object value;
+                    if (reply == null || !reply.TryGetValue("Policies", out value) || !(value is object[]))
+                        throw new InvalidOperationException("Unexpected CiTool policy inventory.");
+                    foreach (object item in (object[])value)
+                    {
+                        var entry = item as Dictionary<string, object>;
+                        Guid id;
+                        if (entry == null || !entry.TryGetValue("PolicyID", out value) ||
+                            !Guid.TryParse(value as string, out id))
+                            throw new InvalidOperationException("Unexpected CiTool policy identifier.");
+                        if (id == new Guid("76ef638d-a057-422c-9862-e39e61ec137e") ||
+                            id == new Guid("515668c3-1ea5-4d72-bce9-6744ef03b3f1")) return true;
+                    }
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(L10n.IsZh
+                    ? "无法确认应用标签策略已清理，已停止卸载。请检查应用保护状态后重试。"
+                    : "Could not confirm that application tag policies were removed. Check Application Protection before retrying uninstall.", ex);
+            }
+        }
+
         internal static int RunSc(string arguments, out string output)
         {
             using (Process p = Process.Start(new ProcessStartInfo
@@ -744,6 +885,15 @@ namespace MihomoKillSwitchSetup
             }
         }
 
+        internal static void CheckAppGuardServiceLocation(string installDir)
+        {
+            using (RegistryKey service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + AppGuardServiceName))
+            {
+                if (service != null && !AppGuardServiceOwnedBy(installDir))
+                    throw new InvalidOperationException("A " + AppGuardServiceName + " service from another install location exists. Uninstall it first; it was not modified.");
+            }
+        }
+
         /// <summary>Stops the product service if it belongs to this install. Rules stay in place.</summary>
         /// <returns>True when a service that was running or stopping reached Stopped.</returns>
         internal static bool StopAppGuardService(string installDir)
@@ -764,8 +914,7 @@ namespace MihomoKillSwitchSetup
             string o;
             string bin = "binPath= \"\\\"" + exePath + "\\\"\"";
             bool exists = RunSc("query " + AppGuardServiceName, out o) == 0;
-            if (exists && !AppGuardServiceOwnedBy(Path.GetDirectoryName(exePath)))
-                throw new InvalidOperationException("A " + AppGuardServiceName + " service from another install location exists. Uninstall it first; it was not modified.");
+            if (exists) CheckAppGuardServiceLocation(Path.GetDirectoryName(exePath));
             int rc = exists
                 ? RunSc("config " + AppGuardServiceName + " " + bin + " start= auto", out o)
                 : RunSc("create " + AppGuardServiceName + " " + bin + " start= auto obj= LocalSystem DisplayName= \"Mihomo Kill Switch Application Protection\"", out o);
@@ -954,8 +1103,13 @@ namespace MihomoKillSwitchSetup
             }
 
             List<string> failures = new List<string>();
-            bool appRulesPresent;
-            try { appRulesPresent = ReadAppProtectionObjectsPresent(); }
+            bool globalRulesPresent, appRulesPresent;
+            try
+            {
+                CheckAppGuardServiceLocation(installDir);
+                globalRulesPresent = ReadWfpSublayerActive();
+                appRulesPresent = ReadAppProtectionObjectsPresent() || ReadPackageTagPoliciesPresent();
+            }
             catch (InvalidOperationException ex)
             {
                 MessageBox.Show(ex.Message, L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -969,9 +1123,21 @@ namespace MihomoKillSwitchSetup
                     L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            if (globalRulesPresent)
+            {
+                MessageBox.Show(L10n.IsZh
+                    ? "全局断线保护仍处于开启状态，已暂停卸载。请先关闭需要防直连的应用，在托盘中手动关闭全局断线保护，再重试卸载。"
+                    : "Global Protection is still enabled. Close apps that must not connect directly, turn off Global Protection in the tray, then retry uninstall.",
+                    L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             StopRunningTrayForInstallDir(installDir);
             string serviceFailure = RemoveAppGuardService(installDir);
-            if (serviceFailure != null) failures.Add(serviceFailure);
+            if (serviceFailure != null)
+            {
+                MessageBox.Show(serviceFailure, L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             StopProductProcesses(installDir);
 
             // Only remove ClashKillSwitch-AutoStart if its XML points to this installDir

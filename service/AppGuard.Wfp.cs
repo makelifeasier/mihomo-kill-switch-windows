@@ -478,7 +478,8 @@ namespace MihomoAppGuard
                         byte[] appId;
                         PlanCondition identity = f.Conditions.Find(c => c.Field == PlanField.AppId || c.Field == PlanField.PackageSid);
                         bool dnsClient = f.Conditions.Exists(c => c.Field == PlanField.DnsClient);
-                        if (!present.Contains(f.Key) || !ReadInstalledFilter(engine, f.Key, marker, identity, dnsClient, out appId))
+                        PlanCondition tag = f.Conditions.Find(c => c.Field == PlanField.PackageTag);
+                        if (!present.Contains(f.Key) || !ReadInstalledFilter(engine, f.Key, marker, identity, dnsClient, tag, out appId))
                         {
                             state.MissingKeys.Add(f.Key);
                             continue;
@@ -507,7 +508,7 @@ namespace MihomoAppGuard
             return Encoding.ASCII.GetBytes("MihomoAppGuard/rules-2:" + plan.PolicyFingerprint);
         }
 
-        private static bool ReadInstalledFilter(IntPtr engine, Guid key, byte[] marker, PlanCondition identity, bool dnsClient, out byte[] appId)
+        private static bool ReadInstalledFilter(IntPtr engine, Guid key, byte[] marker, PlanCondition identity, bool dnsClient, PlanCondition tag, out byte[] appId)
         {
             appId = null;
             IntPtr filterPtr;
@@ -520,13 +521,16 @@ namespace MihomoAppGuard
                 if (filter.ProviderData.Size != marker.Length || filter.ProviderData.Data == IntPtr.Zero) return false;
                 for (int i = 0; i < marker.Length; i++)
                     if (Marshal.ReadByte(filter.ProviderData.Data, i) != marker[i]) return false;
-                if (identity == null && !dnsClient) return true;
-                Guid identityField = dnsClient ? FieldUserId : FieldKey(identity.Field);
+                if (identity == null && !dnsClient && tag == null) return true;
+                Guid identityField = dnsClient || tag != null ? FieldUserId : FieldKey(identity.Field);
                 int size = Marshal.SizeOf(typeof(Condition));
                 for (int i = 0; i < filter.ConditionCount; i++)
                 {
                     var c = (Condition)Marshal.PtrToStructure(IntPtr.Add(filter.Conditions, i * size), typeof(Condition));
                     if (c.Field != identityField || c.Match != MatchEqual || c.Value.Data == IntPtr.Zero) continue;
+                    if (tag != null)
+                        return c.Value.Type == TypeSecurityDescriptor &&
+                            System.Linq.Enumerable.SequenceEqual(ReadBlob(c.Value.Data), PackageTagDescriptor(tag.Tag));
                     if (dnsClient)
                         return c.Value.Type == TypeSecurityDescriptor &&
                             new RawSecurityDescriptor(ReadBlob(c.Value.Data), 0).GetSddlForm(AccessControlSections.Access) ==
@@ -534,7 +538,7 @@ namespace MihomoAppGuard
                     if (identity.Field == PlanField.PackageSid && c.Value.Type == TypeSid) appId = ReadSid(c.Value.Data);
                     if (identity.Field == PlanField.AppId && c.Value.Type == TypeByteBlob) appId = ReadBlob(c.Value.Data);
                 }
-                return !dnsClient;
+                return !dnsClient && tag == null;
             }
             finally { FwpmFreeMemory0(ref filterPtr); }
         }
@@ -669,10 +673,38 @@ namespace MihomoAppGuard
             Check(FwpmFilterAdd0(engine, ref filter, IntPtr.Zero, IntPtr.Zero), "Add " + f.Name);
         }
 
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(
+            string sddl, uint revision, out IntPtr descriptor, out int size);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        private static byte[] PackageTagDescriptor(string tag)
+        {
+            if (tag != RulePlanner.ChatGptPackageTag && tag != RulePlanner.ClaudePackageTag)
+                throw new InvalidOperationException("Invalid package tag.");
+            IntPtr descriptor;
+            int size;
+            string sddl = "O:SYG:SYD:(XA;;CC;;;WD;(Exists POLICYAPPID://" + tag + "))";
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out descriptor, out size))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            try
+            {
+                var bytes = new byte[size];
+                Marshal.Copy(descriptor, bytes, 0, size);
+                return bytes;
+            }
+            finally { LocalFree(descriptor); }
+        }
+
         private static Condition ToNative(PlanCondition c, IList<byte[]> appIds, List<IntPtr> native)
         {
             switch (c.Field)
             {
+                case PlanField.PackageTag:
+                    return Cond(FieldUserId, MatchEqual, TypeSecurityDescriptor, AllocBlob(PackageTagDescriptor(c.Tag), native));
                 case PlanField.DnsClient:
                     return Cond(FieldUserId, MatchEqual, TypeSecurityDescriptor, AllocBlob(DnsClientDescriptor(), native));
                 case PlanField.PackageSid:
@@ -745,6 +777,7 @@ namespace MihomoAppGuard
             {
                 case PlanField.AppId: return FieldAppId;
                 case PlanField.PackageSid: return FieldPackageId;
+                case PlanField.PackageTag:
                 case PlanField.DnsClient: return FieldUserId;
                 case PlanField.LoopbackFlag: return FieldFlags;
                 case PlanField.Protocol: return FieldProtocol;

@@ -40,6 +40,7 @@ try {
         "/resource:$resIco,MihomoGuard.ico",
         '/r:System.dll',
         '/r:System.ServiceProcess.dll',
+        '/r:System.Web.Extensions.dll',
         '/r:System.Drawing.dll',
         '/r:System.Windows.Forms.dll',
         '/r:System.IO.Compression.dll',

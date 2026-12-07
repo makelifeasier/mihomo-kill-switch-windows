@@ -76,6 +76,14 @@ namespace MihomoAppGuard
             var options = new EngineOptions {
                 InstallRoot = InstallRoot,
                 HandoverPlanInstalled = IsPlanInstalled,
+                CleanupUnusedPackageTags = delegate {
+                    if (!WfpRuleExecutor.AnyProductObjectsPresent()) PackageTagPolicy.CleanupAll(false);
+                },
+                ConfigurePackageTag = delegate(string family, bool enabled) {
+                    var tag = new PackageTagPolicy(family);
+                    tag.SetInstalled(enabled);
+                    if (enabled) PackageProcessTags.RequireTaggedProcesses(tag.Family, tag.Tag);
+                },
                 ConfigureSystemDns = hosting == Hosting.Persistent ? (Action<bool>)SystemDnsPolicy.SetLoopbackRoute : null
             };
             var store = new FilePolicyStore(PolicyPath) { UntrustedWriter = FileTrust.UntrustedWriter };
@@ -166,7 +174,11 @@ namespace MihomoAppGuard
             req["Command"] = command;
             var json = new JavaScriptSerializer { MaxJsonLength = AppGuardConstants.MaxFrameBytes };
             // verify-now can run a 15 s egress check plus a first-hop check; leave room for both.
-            string reply = AppGuardClient.Send(pipe, json.Serialize(req), ExePath, 30000);
+            // App Control may refresh two policies and restart two packaged helpers.
+            // Keep the pipe connection deadline short while allowing the serialized mutation to finish.
+            int responseTimeout = command == "apply" || command == "disable" ? 270000 : 30000;
+            string reply = AppGuardClient.Send(pipe, json.Serialize(req), ExePath, 30000,
+                responseTimeoutMs: responseTimeout);
             Console.WriteLine(reply);
             var d = PolicyJson.ParseValue(reply) as Dictionary<string, object>;
             object ok;
@@ -305,6 +317,7 @@ namespace MihomoAppGuard
             {
                 SystemDnsPolicy.SetLoopbackRoute(false);
                 foreach (string line in WfpRuleExecutor.EmergencyRemove()) Console.WriteLine(line);
+                PackageTagPolicy.CleanupAll(false);
             }
             catch (Exception ex) { Console.Error.WriteLine("cleanup: " + ex.Message + " (safe to retry)"); exit = 1; }
             Console.WriteLine(exit == 0 ? "EMERGENCY_REMOVE_OK" : "EMERGENCY_REMOVE_INCOMPLETE");
@@ -314,6 +327,15 @@ namespace MihomoAppGuard
         private static int UninstallCheck()
         {
             bool present = WfpRuleExecutor.AnyProductObjectsPresent();
+            if (!present)
+            {
+                try { PackageTagPolicy.CleanupAll(true); }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("Package tag cleanup could not be verified: " + ex.Message);
+                    return 3;
+                }
+            }
             Console.WriteLine(present ? "APP_RULES_PRESENT" : "APP_RULES_ABSENT");
             return present ? 3 : 0;
         }

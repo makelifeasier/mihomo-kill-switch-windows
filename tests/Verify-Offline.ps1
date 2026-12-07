@@ -97,7 +97,15 @@ Step 'Build installer from whitelist payload' {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     [void](New-Item -ItemType Directory -Path $stage)
     foreach ($name in @('TrayEntry.ps1', 'Clash-Kill-Switch.ps1', 'Tray.ps1', 'AppProtection.ps1', 'KillSwitch.cs', 'MihomoGuard.ico', 'README.md')) {
-        Copy-Item -LiteralPath (Join-Path $root $name) -Destination $stage
+        $path = Join-Path $root $name
+        if ($name.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase)) {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xef -and $bytes[1] -eq 0xbb -and $bytes[2] -eq 0xbf
+            if (!$hasBom -and [Text.Encoding]::UTF8.GetString($bytes) -match '[^\u0000-\u007f]') {
+                throw "$name contains non-ASCII text and needs a UTF-8 BOM for Windows PowerShell 5.1."
+            }
+        }
+        Copy-Item -LiteralPath $path -Destination $stage
     }
     Copy-Item -LiteralPath $exe -Destination $stage
     $zip = Join-Path $OutputDirectory 'payload-check.zip'

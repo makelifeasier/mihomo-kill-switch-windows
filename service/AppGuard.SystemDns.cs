@@ -107,8 +107,13 @@ try {
 
         public static void SetLoopbackRoute(bool enabled)
         {
-            string powerShellDirectory = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0");
             string script = (enabled ? "$enableLoopback = $true\r\n" : "$enableLoopback = $false\r\n") + Script;
+            RunProtectedPowerShell(script, Success, "Windows DNS policy update", TimeoutMilliseconds);
+        }
+
+        internal static void RunProtectedPowerShell(string script, string success, string operation, int timeoutMilliseconds)
+        {
+            string powerShellDirectory = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0");
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
             var start = new ProcessStartInfo
             {
@@ -136,31 +141,31 @@ try {
                 }
                 Task<string> output = process.StandardOutput.ReadToEndAsync();
                 Task<string> errors = process.StandardError.ReadToEndAsync();
-                if (!process.WaitForExit(TimeRemaining(elapsed)))
+                if (!process.WaitForExit(TimeRemaining(elapsed, timeoutMilliseconds)))
                 {
                     try { process.Kill(); process.WaitForExit(1000); }
                     catch (InvalidOperationException) { } // The process already exited.
                     catch (System.ComponentModel.Win32Exception ex)
                     {
-                        throw new TimeoutException("Windows DNS policy update timed out and PowerShell could not be stopped. Verify DNS policy state before retrying.", ex);
+                        throw new TimeoutException(operation + " timed out and PowerShell could not be stopped.", ex);
                     }
-                    throw new TimeoutException("Windows DNS policy update timed out. Verify DNS policy state before retrying.");
+                    throw new TimeoutException(operation + " timed out.");
                 }
-                if (!Task.WaitAll(new Task[] { output, errors }, TimeRemaining(elapsed)))
-                    throw new TimeoutException("Windows DNS policy output did not close. Verify DNS policy state before retrying.");
+                if (!Task.WaitAll(new Task[] { output, errors }, TimeRemaining(elapsed, timeoutMilliseconds)))
+                    throw new TimeoutException(operation + " output did not close.");
 
-                if (process.ExitCode != 0 || !String.Equals(output.Result.Trim(), Success, StringComparison.Ordinal))
+                if (process.ExitCode != 0 || !String.Equals(output.Result.Trim(), success, StringComparison.Ordinal))
                 {
                     string detail = (errors.Result + " " + output.Result).Replace('\r', ' ').Replace('\n', ' ').Trim();
                     if (detail.Length > 500) detail = detail.Substring(0, 500) + "...";
-                    throw new InvalidOperationException("Windows DNS policy update failed (PowerShell exit " + process.ExitCode + "). " + detail);
+                    throw new InvalidOperationException(operation + " failed (PowerShell exit " + process.ExitCode + "). " + detail);
                 }
             }
         }
 
-        private static int TimeRemaining(Stopwatch elapsed)
+        private static int TimeRemaining(Stopwatch elapsed, int timeoutMilliseconds)
         {
-            return (int)Math.Max(0, TimeoutMilliseconds - elapsed.ElapsedMilliseconds);
+            return (int)Math.Max(0, timeoutMilliseconds - elapsed.ElapsedMilliseconds);
         }
     }
 }

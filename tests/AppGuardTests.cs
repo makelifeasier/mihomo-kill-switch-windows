@@ -34,6 +34,7 @@ namespace MihomoAppGuard.Tests
                 Run("identity: path normalization", IdentityNormalization);
                 Run("identity: selection rules", IdentitySelection);
                 Run("identity: package SID rule scope", PackageIdentityRules);
+                Run("identity: package tag rule scope", PackageTagRules);
                 Run("identity: protected package launch gate", PackageLaunchGate);
                 Run("identity: proxy, hops, verification settings", ProxyAndVerificationValidation);
                 Run("plan: invariants and ownership keys", PlanInvariants);
@@ -45,6 +46,7 @@ namespace MihomoAppGuard.Tests
                 Run("engine: missing policy leaves rules untouched", EngineMissingPolicy);
                 Run("engine: failed transaction keeps last effective protection", EngineFailedTransaction);
                 Run("engine: save failure rolls back rules", EngineSaveFailureRollback);
+                Run("engine: tag deployment failure restores active policy", PackageTagRollback);
                 Run("engine: duplicate identity by resolved image", EngineDuplicateIdentity);
                 Run("engine: unreadable policy retains rules", EngineCorruptPolicy);
                 Run("engine: restart does not churn complete rules", EngineRestartNoChurn);
@@ -364,6 +366,43 @@ namespace MihomoAppGuard.Tests
             True(new SecurityIdentifier(chatSid, 0).Value.StartsWith("S-1-15-2-", StringComparison.Ordinal), "valid package SID");
         }
 
+        private static void PackageTagRules()
+        {
+            var policy = Policy();
+            policy.Applications.Add(new SelectedIdentity { PackageFamily = "OpenAI.Codex_2p2nqsd0c76g0" });
+            policy.Applications.Add(new SelectedIdentity { PackageFamily = "Claude_pzs8sxrjxfjjc" });
+            foreach (Hosting hosting in new[] { Hosting.Persistent, Hosting.Session })
+            {
+                RulePlan legacy = RulePlanner.Build(policy, hosting);
+                True(!legacy.Filters.Any(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)), "legacy plans do not assume installed tags");
+                RulePlan tagged = RulePlanner.Build(policy, hosting, true);
+                RulePlanner.AssertInvariants(tagged);
+                Equal(6, tagged.Filters.Count(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)), "three tagged filters per selected package");
+
+                foreach (SelectedIdentity app in policy.Applications)
+                {
+                    var request = new SimRequest {
+                        IdentitySlot = -1, PackageTag = RulePlanner.PackageTagForFamily(app.PackageFamily),
+                        Layer = PlanLayer.ConnectV4, Remote = IPAddress.Parse("192.0.2.4"), RemotePort = 3478, Protocol = 17
+                    };
+                    Equal(SimVerdict.Block, PlanSimulator.Classify(tagged, request), "tag alone blocks IPv4 UDP");
+                    request.Layer = PlanLayer.ConnectV6;
+                    request.Remote = IPAddress.Parse("2001:db8::4");
+                    request.Protocol = 6;
+                    Equal(SimVerdict.Block, PlanSimulator.Classify(tagged, request), "tag alone blocks IPv6 TCP");
+                    request.Layer = PlanLayer.ConnectV4;
+                    request.Remote = IPAddress.Loopback;
+                    request.Loopback = true;
+                    request.RemotePort = policy.ProtectedProxy.Port;
+                    Equal(SimVerdict.Permit, PlanSimulator.Classify(tagged, request), "tag alone permits protected TCP endpoint");
+                    request.RemotePort++;
+                    Equal(SimVerdict.Block, PlanSimulator.Classify(tagged, request), "tag blocks other loopback ports");
+                    request.PackageTag = "UnrelatedTag";
+                    Equal(SimVerdict.NoMatch, PlanSimulator.Classify(tagged, request), "unselected app unaffected");
+                }
+            }
+        }
+
         private static void PackageLaunchGate()
         {
             const string family = "Claude_pzs8sxrjxfjjc";
@@ -638,6 +677,45 @@ namespace MihomoAppGuard.Tests
             d["Command"] = "apply";
             d["Policy"] = PolicyJson.ParseValue(PolicyJson.Serialize(p));
             return d;
+        }
+
+        private static void PackageTagRollback()
+        {
+            const string Family = "OpenAI.Codex_2p2nqsd0c76g0";
+            Equal(WfpRuleExecutor.FieldKey(PlanField.DnsClient), WfpRuleExecutor.FieldKey(PlanField.PackageTag), "tag uses ALE user ID field");
+            var executor = new FakeExecutor(Hosting.Persistent);
+            var store = new MemoryStore();
+            var sockets = new FakeSockets();
+            bool fail = true;
+            bool rulePrecededTag = false;
+            var settings = new EngineOptions {
+                PathFacts = Facts(),
+                ConfigurePackageTag = delegate(string family, bool enabled) {
+                    Equal(Family, family, "deploy only the selected family");
+                    True(enabled, "applying a policy installs the tag");
+                    rulePrecededTag = executor.Installed.Filters.Any(f =>
+                        f.Conditions.Any(c => c.Field == PlanField.PackageTag));
+                    if (fail) throw new InvalidOperationException("test deployment error");
+                }
+            };
+            using (var supervisor = new ProxySupervisor(sockets, Path.Combine(tempRoot, "tag-policy-run")))
+            using (var engine = new AppGuardEngine(Hosting.Persistent, executor, store, sockets, supervisor, settings))
+            {
+                AppPolicy original = Policy(AppA);
+                engine.Apply(original);
+                string fingerprint = executor.Installed.PolicyFingerprint;
+                AppPolicy selected = Policy();
+                selected.Applications.Add(new SelectedIdentity { PackageFamily = Family });
+                Throws<PolicyException>(() => engine.Apply(selected), "tag deployment failure");
+                True(rulePrecededTag, "tag-aware WFP filter precedes the policy install");
+                Equal(fingerprint, executor.Installed.PolicyFingerprint, "previous rules restored");
+                True(!executor.Installed.Filters.Any(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)),
+                    "failed policy leaves no new network rules");
+                fail = false;
+                engine.Apply(selected);
+                True(executor.Installed.Filters.Any(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)),
+                    "retry commits the tag-aware plan");
+            }
         }
 
         private static void EngineSaveFailureRollback()

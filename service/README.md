@@ -95,12 +95,13 @@ A shared Mihomo instance (for example Clash Verge's core) is never accepted as t
   shells and desktop hosts are refused.
 * Select the current ChatGPT package (`OpenAI.Codex_2p2nqsd0c76g0`) or Claude package
   (`Claude_pzs8sxrjxfjjc`) from **Add app**. In schema 1 JSON, use an application entry with
-  `PackageFamily` as its identity, in place of `Path`. The service derives the package SID
-  from the exact family and matches it with `ALE_PACKAGE_ID`, so a package version change
-  within the same family keeps the identity. The package rule covers sockets classified by WFP
-  under that SID, including helpers that retain it. Independently hosted services or processes
-  with a different identity require their own coverage. `IdentityVerified` verifies the installed
-  SID, and the existing live socket audit measures Win32 paths only.
+  `PackageFamily` as its identity, in place of `Path`. AppGuard uses the package SID for
+  sockets classified under that SID and an AppId tag policy keyed to the package family for
+  full-trust package processes. The tag covers native processes across updates within the
+  same family. Once the tag policy is installed, AppGuard restarts any registered supported
+  packaged helper service that needs the tag and checks the live package identities. Helpers
+  outside the selected package family require their own selection. The live socket audit
+  measures Win32 paths only.
   For a fresh protected desktop launch, close the existing app and run from a normal
   desktop PowerShell window. The command checks the selected package rule and the supervised
   proxy listener before requesting activation with a per-launch HTTP proxy.

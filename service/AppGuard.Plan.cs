@@ -10,7 +10,7 @@ namespace MihomoAppGuard
 {
     public enum PlanLayer { ConnectV4, ConnectV6, RecvAcceptV4, RecvAcceptV6, ListenV4, ListenV6, BindV4, BindV6 }
     public enum PlanAction { Permit, Block }
-    public enum PlanField { AppId, RemoteAddressV4, RemoteAddressV6, RemotePort, LocalPort, Protocol, LoopbackFlag, PackageSid, DnsClient }
+    public enum PlanField { AppId, RemoteAddressV4, RemoteAddressV6, RemotePort, LocalPort, Protocol, LoopbackFlag, PackageSid, DnsClient, PackageTag }
     public enum Hosting { Persistent, Session }
 
     public sealed class PlanCondition
@@ -18,6 +18,7 @@ namespace MihomoAppGuard
         public PlanField Field;
         public int IdentitySlot = -1;    // AppId or PackageSid: index into RulePlan.Identities
         public byte[] Address;           // network-order bytes; full-length match (/32 or /128)
+        public string Tag;
         public int Number;               // port or protocol
     }
 
@@ -124,7 +125,25 @@ namespace MihomoAppGuard
         /// The protected proxy may only reach its configured first hops and accept loopback connections.
         /// Only the protected proxy image may listen on proxyPort. Nothing else on the machine matches.
         /// </summary>
+        internal const string ChatGptPackageTag = "MihomoAppGuardOpenAI";
+        internal const string ClaudePackageTag = "MihomoAppGuardClaude";
+
+        internal static string PackageTagForFamily(string family)
+        {
+            switch (family)
+            {
+                case "OpenAI.Codex_2p2nqsd0c76g0": return ChatGptPackageTag;
+                case "Claude_pzs8sxrjxfjjc": return ClaudePackageTag;
+                default: throw new InvalidOperationException("Unsupported package tag family.");
+            }
+        }
+
         public static RulePlan Build(AppPolicy policy, Hosting hosting)
+        {
+            return Build(policy, hosting, false);
+        }
+
+        internal static RulePlan Build(AppPolicy policy, Hosting hosting, bool usePackageTags)
         {
             if (policy == null || !policy.Enabled) throw new PolicyException("Cannot plan rules for a disabled policy.");
             var plan = new RulePlan {
@@ -154,6 +173,15 @@ namespace MihomoAppGuard
                 Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Block, 1, tag + " block IPv4 accept", identity);
                 Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Permit, 13, tag + " accept loopback IPv6", identity, Loop());
                 Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Block, 1, tag + " block IPv6 accept", identity);
+                if (usePackageTags && app.PackageFamily != null)
+                {
+                    var tagged = new PlanCondition { Field = PlanField.PackageTag, Tag = PackageTagForFamily(app.PackageFamily), IdentitySlot = id };
+                    Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Permit, 15,
+                        tag + " tagged protected proxy endpoint", tagged, Loop(), Addr(PlanField.RemoteAddressV4, loopback4),
+                        Num(PlanField.Protocol, TcpProtocol), Num(PlanField.RemotePort, port));
+                    Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Block, 1, tag + " tagged IPv4 block", tagged);
+                    Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV6, PlanAction.Block, 1, tag + " tagged IPv6 block", tagged);
+                }
             }
 
             ProtectedProxySettings pp = policy.ProtectedProxy;
@@ -248,6 +276,22 @@ namespace MihomoAppGuard
                             throw new InvalidOperationException("Identity condition type does not match its slot: " + f.Name);
                         hasApp = true;
                     }
+                    if (c.Field == PlanField.PackageTag)
+                    {
+                        if (c.IdentitySlot < 0 || c.IdentitySlot >= plan.Identities.Count ||
+                            c.Tag != PackageTagForFamily(plan.Identities[c.IdentitySlot].PackageFamily) ||
+                            (f.Layer != PlanLayer.ConnectV4 && f.Layer != PlanLayer.ConnectV6))
+                            throw new InvalidOperationException("Unexpected package tag condition: " + f.Name);
+                        if (f.Action == PlanAction.Permit &&
+                            (f.Layer != PlanLayer.ConnectV4 || f.Conditions.Count != 5 ||
+                             !f.Conditions.Exists(x => x.Field == PlanField.LoopbackFlag) ||
+                             !f.Conditions.Exists(x => x.Field == PlanField.RemoteAddressV4 && x.Address != null &&
+                                  new IPAddress(x.Address).Equals(IPAddress.Loopback)) ||
+                             !f.Conditions.Exists(x => x.Field == PlanField.Protocol && x.Number == TcpProtocol) ||
+                             !f.Conditions.Exists(x => x.Field == PlanField.RemotePort && x.Number == plan.ProxyPort)))
+                            throw new InvalidOperationException("Unsafe package tag permit: " + f.Name);
+                        hasApp = true;
+                    }
                     if (c.Field == PlanField.DnsClient)
                     {
                         if (!plan.ProtectSystemDns || (f.Layer != PlanLayer.ConnectV4 && f.Layer != PlanLayer.ConnectV6))
@@ -284,6 +328,7 @@ namespace MihomoAppGuard
         public int Protocol;
         public bool Loopback;
         public bool DnsClient;
+        public string PackageTag;
     }
 
     public enum SimVerdict { NoMatch, Permit, Block }
@@ -314,6 +359,7 @@ namespace MihomoAppGuard
                 {
                     case PlanField.AppId:
                     case PlanField.PackageSid: if (req.IdentitySlot != c.IdentitySlot) return false; break;
+                    case PlanField.PackageTag: if (req.PackageTag != c.Tag) return false; break;
                     case PlanField.DnsClient: if (!req.DnsClient) return false; break;
                     case PlanField.LoopbackFlag: if (!req.Loopback) return false; break;
                     case PlanField.Protocol: if (req.Protocol != c.Number) return false; break;

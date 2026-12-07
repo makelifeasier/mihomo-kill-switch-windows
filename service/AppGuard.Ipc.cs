@@ -258,11 +258,11 @@ namespace MihomoAppGuard
         private static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder name, ref int size);
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr OpenSCManager(string machine, string database, uint access);
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr OpenService(IntPtr manager, string name, uint access);
-        [DllImport("advapi32.dll")]
+        [DllImport("advapi32.dll", SetLastError = true)]
         private static extern bool QueryServiceStatusEx(IntPtr service, int infoLevel, out ServiceStatusProcess status,
             int size, out int needed);
         [DllImport("advapi32.dll")]
@@ -298,18 +298,30 @@ namespace MihomoAppGuard
             // SCM supplies the PID of the exact registered service to callers with query-status permission.
             int pipePid;
             if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out pipePid) || pipePid <= 0) return false;
+            try { return GetRunningServicePid(AppGuardConstants.ServiceName) == pipePid; }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+        }
+
+        internal static int GetRunningServicePid(string serviceName)
+        {
             IntPtr manager = OpenSCManager(null, null, 1); // SC_MANAGER_CONNECT
-            if (manager == IntPtr.Zero) return false;
+            if (manager == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
             try
             {
-                IntPtr service = OpenService(manager, AppGuardConstants.ServiceName, 4); // SERVICE_QUERY_STATUS
-                if (service == IntPtr.Zero) return false;
+                IntPtr service = OpenService(manager, serviceName, 4); // SERVICE_QUERY_STATUS
+                if (service == IntPtr.Zero)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 1060) return 0; // Optional packaged service is not installed.
+                    throw new System.ComponentModel.Win32Exception(error);
+                }
                 try
                 {
                     ServiceStatusProcess status;
                     int needed;
-                    return QueryServiceStatusEx(service, 0, out status, Marshal.SizeOf(typeof(ServiceStatusProcess)), out needed) &&
-                        status.CurrentState == 4 && status.ProcessId == (uint)pipePid; // SERVICE_RUNNING
+                    if (!QueryServiceStatusEx(service, 0, out status, Marshal.SizeOf(typeof(ServiceStatusProcess)), out needed))
+                        throw new System.ComponentModel.Win32Exception();
+                    return status.CurrentState == 4 ? (int)status.ProcessId : 0; // SERVICE_RUNNING
                 }
                 finally { CloseServiceHandle(service); }
             }
@@ -318,7 +330,7 @@ namespace MihomoAppGuard
 
         /// <param name="expectedServerImage">Full path of the installed service executable. Null skips the check (tests only).</param>
         public static string Send(string pipeName, string requestJson, string expectedServerImage, int timeoutMs,
-            bool allowInstalledServicePid = false)
+            bool allowInstalledServicePid = false, int? responseTimeoutMs = null)
         {
             // Explicit rights: PipeDirection.InOut would request GENERIC_WRITE, which includes FILE_CREATE_PIPE_INSTANCE
             // (the same bit as FILE_APPEND_DATA). The pipe ACL deliberately withholds that right from clients.
@@ -337,7 +349,7 @@ namespace MihomoAppGuard
                         throw new IpcException("The pipe is not served by the installed application protection service.");
                 }
                 Framing.WriteFrame(pipe, requestJson);
-                return Framing.ReadFrame(pipe, timeoutMs);
+                return Framing.ReadFrame(pipe, responseTimeoutMs ?? timeoutMs);
             }
         }
 
