@@ -14,7 +14,7 @@ diff --git a/hub/route/configs.go b/hub/route/configs.go
 index 75c275630c2b0204caa6190a150278216c80d9fe..cc948b0c4bbaa9c69ccc75f7c01d33ad5484d006 100644
 --- a/hub/route/configs.go
 +++ b/hub/route/configs.go
-@@ -339,6 +339,17 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
+@@ -339,6 +339,18 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
  		return
  	}
  
@@ -25,7 +25,8 @@ index 75c275630c2b0204caa6190a150278216c80d9fe..cc948b0c4bbaa9c69ccc75f7c01d33ad
 +		allowInterlockMutation(w, r, policyErr, false)
 +		return
 +	}
-+	if !allowInterlockMutation(w, r, checkModeInterlockPatch(general), general.Mode != nil && *general.Mode != tunnel.Mode()) {
++	changesRoute := general.Tun != nil || (general.Mode != nil && *general.Mode != tunnel.Mode())
++	if !allowInterlockMutation(w, r, checkModeInterlockPatch(general), changesRoute) {
 +		return
 +	}
 +
@@ -36,7 +37,7 @@ index 75c275630c2b0204caa6190a150278216c80d9fe..cc948b0c4bbaa9c69ccc75f7c01d33ad
  		resolver.DisableIPv6 = !*general.IPv6
  	}
  
-+	if general.Mode != nil {
++	if general.Mode != nil || general.Tun != nil {
 +		if err := confirmModeInterlock(policy); err != nil {
 +			render.Status(r, http.StatusServiceUnavailable)
 +			render.JSON(w, r, newError(err.Error()))
@@ -75,17 +76,19 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..ed4337bfe5c6dbdf0d958b72f47d887e800e0d3f
 --- /dev/null
 +++ b/hub/route/mode_interlock.go
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,301 @@
 +package route
 +
 +import (
 +	"context"
 +	"encoding/json"
 +	"errors"
++	"net"
 +	"os"
 +	"os/exec"
 +	"path/filepath"
 +	"runtime"
++	"strconv"
 +	"sync"
 +	"time"
 +
@@ -334,7 +337,19 @@ index 0000000000000000000000000000000000000000..ed4337bfe5c6dbdf0d958b72f47d887e
 +	if err := policy.authorize(tunnel.Mode(), listener.LastTunConf.Enable, tunnel.Rules()); err != nil {
 +		return err
 +	}
-+	reply, err := callModeBroker(policy.Broker, "--mode-interlock-confirm", policy.Mode, policy.Generation)
++	arguments := []string{"--mode-interlock-confirm", policy.Mode, policy.Generation}
++	if policy.Mode == "rule" {
++		iface, err := net.InterfaceByName(listener.GetTunConf().Device)
++		if err != nil || iface.Flags&net.FlagUp == 0 {
++			return errors.New("ClashKill could not identify the live Rule TUN adapter")
++		}
++		image, err := os.Executable()
++		if err != nil {
++			return errors.New("ClashKill could not identify the running Mihomo core")
++		}
++		arguments = append(arguments, image, strconv.Itoa(iface.Index))
++	}
++	reply, err := callModeBroker(policy.Broker, arguments...)
 +	if err == nil && policy.Mode == "global" && reply.Held && reply.AwaitingGlobal {
 +		// The controller can enter Global while the network stays blocked for the tray handoff.
 +		return nil

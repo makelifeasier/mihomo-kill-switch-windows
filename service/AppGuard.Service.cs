@@ -39,7 +39,7 @@ namespace MihomoAppGuard
             executor = parts.Executor;
             engine = parts.Engine;
             modeBroker = new ModeTransitionBroker(engine);
-            modeBroker.ProtectGlobalServiceTransition(false);
+            modeBroker.ProtectServiceTransition(false);
             engine.Start(true);
             server = new PipeServer(AppGuardConstants.PipeName, modeBroker, new ElevatedAdminAuthorizer(), AppGuardConstants.RequestTimeoutMs);
             server.Start();
@@ -52,7 +52,7 @@ namespace MihomoAppGuard
         // Protected applications fail closed until the service starts again or a user disables protection.
         private void Shutdown()
         {
-            if (modeBroker != null) { modeBroker.ProtectGlobalServiceTransition(true); modeBroker = null; }
+            if (modeBroker != null) { modeBroker.ProtectServiceTransition(true); modeBroker = null; }
             if (server != null) { server.Dispose(); server = null; }
             if (engine != null) { engine.Dispose(); engine = null; }
             if (executor != null) { executor.Dispose(); executor = null; }
@@ -91,7 +91,7 @@ namespace MihomoAppGuard
                 throw new InvalidOperationException("Could not verify the mode interlock in WFP.");
         }
 
-        internal void ProtectGlobalServiceTransition(bool stopping)
+        internal void ProtectServiceTransition(bool stopping)
         {
             lock (modeLock)
             {
@@ -103,9 +103,65 @@ namespace MihomoAppGuard
                     RequireHeld();
                     return;
                 }
-                if (Value(policy, "mode") == "global" && (stopping || !ClashKillSwitch.HasGlobalPacketPolicy()))
+                string mode = Value(policy, "mode");
+                if ((mode == "global" && (stopping || !ClashKillSwitch.HasGlobalPacketPolicy())) ||
+                    (mode == "rule" && !ClashKillSwitch.RuleBoundaryVerified()))
                     RequireHeld();
             }
+        }
+
+        private static void InstallRuleBoundary(Dictionary<string, object> request)
+        {
+            uint interfaceIndex;
+            string core = Value(request, "Core");
+            if (!UInt32.TryParse(Value(request, "InterfaceIndex"), out interfaceIndex) || interfaceIndex == 0 ||
+                String.IsNullOrEmpty(core) || !Path.IsPathRooted(core) || FileTrust.UntrustedWriter(core) != null)
+                throw new PolicyException("Rule mode must confirm a live TUN interface and an approved core image.");
+
+            string manifest = Path.Combine(Path.GetDirectoryName(Program.ExePath), "managed-core.sha256");
+            if (FileTrust.UntrustedWriter(manifest) != null || new FileInfo(manifest).Length > 80 ||
+                !String.Equals(File.ReadAllText(manifest).Trim(), FileTrust.Sha256(core), StringComparison.OrdinalIgnoreCase))
+                throw new PolicyException("Rule mode core does not match the installed approval.");
+
+            string path = Path.Combine(FilePolicyStore.DefaultDirectory, "rule-relay.json");
+            var relayStore = new FilePolicyStore(path) { UntrustedWriter = FileTrust.UntrustedWriter };
+            string relayJson = relayStore.Load();
+            if (relayJson == null)
+            {
+                ClashKillSwitch.SetRuleBoundary(true, interfaceIndex, core);
+            }
+            else
+            {
+                var relay = PolicyJson.ParseValue(relayJson) as Dictionary<string, object>;
+                string image = Value(relay, "Executable");
+                string expectedHash = Value(relay, "Sha256");
+                string protocol = Value(relay, "Protocol");
+                ushort port;
+                System.Net.IPAddress address;
+                if (relay == null || String.IsNullOrEmpty(image) || !Path.IsPathRooted(image) ||
+                    String.Equals(Path.GetFullPath(core), Path.GetFullPath(image), StringComparison.OrdinalIgnoreCase) ||
+                    FileTrust.UntrustedWriter(image) != null || String.IsNullOrEmpty(expectedHash) ||
+                    !String.Equals(expectedHash, FileTrust.Sha256(image), StringComparison.OrdinalIgnoreCase) ||
+                    !System.Net.IPAddress.TryParse(Value(relay, "Address"), out address) ||
+                    System.Net.IPAddress.IsLoopback(address) || (address.IsIPv4MappedToIPv6 || address.IsIPv6Multicast) ||
+                    address.Equals(System.Net.IPAddress.Any) || address.Equals(System.Net.IPAddress.IPv6Any) ||
+                    !UInt16.TryParse(Value(relay, "Port"), out port) || port == 0 ||
+                    (protocol != "tcp" && protocol != "udp"))
+                    throw new PolicyException("The configured Rule relay is not pinned to an approved executable and endpoint.");
+
+                ClashKillSwitch.SetRuleBoundary(true, interfaceIndex, core, image, address, port,
+                    protocol == "tcp" ? (byte)6 : (byte)17);
+            }
+            if (!ClashKillSwitch.RuleBoundaryVerified())
+                throw new InvalidOperationException("The Rule egress boundary could not be verified.");
+        }
+
+        private static void RemoveRuleBoundary()
+        {
+            if (ClashKillSwitch.RuleBoundaryHasObjects())
+                ClashKillSwitch.SetRuleBoundary(false, 0, null);
+            if (ClashKillSwitch.RuleBoundaryHasObjects())
+                throw new InvalidOperationException("The Rule egress boundary still exists.");
         }
 
         private void StorePolicy(Dictionary<string, object> policy)
@@ -183,6 +239,17 @@ namespace MihomoAppGuard
                             break;
                         }
 
+                        if (Value(policy, "mode") == "rule")
+                        {
+                            RequireHeld();
+                            InstallRuleBoundary(request);
+                        }
+                        else if (ClashKillSwitch.RuleBoundaryHasObjects())
+                        {
+                            RequireHeld();
+                            RemoveRuleBoundary();
+                        }
+
                         policy["generation"] = Guid.NewGuid().ToString("N");
                         StorePolicy(policy);
                         ClashKillSwitch.SetPersistentModeHold(false);
@@ -193,6 +260,7 @@ namespace MihomoAppGuard
                         RequireHeld();
                         policy = new Dictionary<string, object> { { "mode", "off" }, { "claudeHosts", new string[0] } };
                         StorePolicy(policy);
+                        RemoveRuleBoundary();
                         ClashKillSwitch.SetPersistentModeHold(false);
                         if (ClashKillSwitch.ModeInterlockHasObjects())
                             return PipeServer.Error("hold_remains", "The mode interlock is still installed.");
@@ -210,6 +278,7 @@ namespace MihomoAppGuard
                 return new Dictionary<string, object> {
                     { "Ok", true }, { "Held", ClashKillSwitch.PersistentModeHoldVerified() },
                     { "AwaitingGlobal", awaitingGlobal },
+                    { "RuleBoundary", ClashKillSwitch.RuleBoundaryVerified() },
                     { "Claude", protectedHosts != null && protectedHosts.Count != 0 },
                     { "Mode", Value(policy, "mode") }
                 };
@@ -311,12 +380,19 @@ namespace MihomoAppGuard
                         if (args.Length < 2 || args.Length > 3 || (args.Length == 3 && args[2] != "--claude")) return Usage();
                         return Client("mode-interlock-stage", new Dictionary<string, object> { { "Mode", args[1] }, { "Claude", args.Length == 3 } }, false);
                     case "--mode-interlock-confirm":
-                        if (args.Length != 3) return Usage();
-                        return Client("mode-interlock-confirm", new Dictionary<string, object> { { "Mode", args[1] }, { "Generation", args[2] } }, false);
+                        if (args.Length != 3 && args.Length != 5) return Usage();
+                        var confirmation = new Dictionary<string, object> { { "Mode", args[1] }, { "Generation", args[2] } };
+                        if (args.Length == 5)
+                        {
+                            confirmation["Core"] = args[3];
+                            confirmation["InterfaceIndex"] = args[4];
+                        }
+                        return Client("mode-interlock-confirm", confirmation, false);
                     case "--emergency-release-mode":
                         if (!IsElevated()) throw new UnauthorizedAccessException("An elevated caller is required.");
+                        ClashKillSwitch.SetRuleBoundary(false, 0, null);
                         ClashKillSwitch.SetPersistentModeHold(false);
-                        return ClashKillSwitch.ModeInterlockHasObjects() ? 3 : 0;
+                        return ClashKillSwitch.ModeInterlockHasObjects() || ClashKillSwitch.RuleBoundaryHasObjects() ? 3 : 0;
                     case "--uninstall-check": return UninstallCheck();
                     default: return Usage();
                 }
@@ -522,7 +598,7 @@ namespace MihomoAppGuard
 
         private static int UninstallCheck()
         {
-            if (ClashKillSwitch.ModeInterlockHasObjects())
+            if (ClashKillSwitch.ModeInterlockHasObjects() || ClashKillSwitch.RuleBoundaryHasObjects())
             {
                 Console.WriteLine("MODE_INTERLOCK_PRESENT");
                 return 3;

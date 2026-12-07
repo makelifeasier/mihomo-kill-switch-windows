@@ -812,7 +812,9 @@ namespace MihomoKillSwitchSetup
                 Guid slotA = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdca");
                 Guid slotB = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdcb");
                 Guid modeGate = new Guid("73801f58-7eef-4aba-8a1a-be9645f02780");
-                foreach (Guid g in includeSession ? new[] { slotA, slotB, modeGate, AppProtectionSublayers[1] } : new[] { slotA, slotB, modeGate })
+                Guid ruleBoundary = new Guid("a5f91ee7-942d-48c3-967f-304ceffbab02");
+                foreach (Guid g in includeSession ? new[] { slotA, slotB, modeGate, ruleBoundary, AppProtectionSublayers[1] } :
+                    new[] { slotA, slotB, modeGate, ruleBoundary })
                 {
                     Guid k = g;
                     IntPtr sub = IntPtr.Zero;
