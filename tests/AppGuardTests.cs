@@ -736,6 +736,14 @@ namespace MihomoAppGuard.Tests
                 True(!(bool)status["RulesActive"] && !(bool)status["IdentityVerified"], "missing tag cannot report coverage");
                 engine.SelfHeal();
                 True(tagInstalled && (bool)engine.BuildStatus()["RulesActive"], "self-heal restores missing App Control policy");
+                string selectedFingerprint = executor.Installed.PolicyFingerprint;
+                store.FailSave = true;
+                fail = true;
+                Throws<PolicyException>(() => engine.Apply(original), "save and tag restoration failures surface");
+                Equal(selectedFingerprint, executor.Installed.PolicyFingerprint, "previous WFP rules survive tag restoration failure");
+                True((bool)engine.BuildStatus()["Inconsistent"], "failed tag restoration is visible");
+                store.FailSave = false;
+                fail = false;
                 engine.Apply(original);
                 True(!tagInstalled, "removing a package from an enabled policy removes its tag");
             }

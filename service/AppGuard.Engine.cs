@@ -452,7 +452,6 @@ namespace MihomoAppGuard
                 string rollback;
                 try
                 {
-                    foreach (string family in removedTags) options.ConfigurePackageTag(family, true);
                     if (routeChanged && !previousDns) options.ConfigureSystemDns(false);
                     if (rulesReplaced)
                     {
@@ -461,6 +460,11 @@ namespace MihomoAppGuard
                         rulesReplaced = false;
                     }
                     var tagErrors = new List<Exception>();
+                    foreach (string family in removedTags)
+                    {
+                        try { options.ConfigurePackageTag(family, true); }
+                        catch (Exception ex) { tagErrors.Add(ex); }
+                    }
                     foreach (string family in addedTags)
                     {
                         try { options.ConfigurePackageTag(family, false); }

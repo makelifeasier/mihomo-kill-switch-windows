@@ -316,6 +316,7 @@ namespace MihomoAppGuard
 
     public static class Program
     {
+        private const int ReadResponseTimeoutMs = 45000;
         public const string SessionPipeName = AppGuardConstants.PipeName + ".session";
 
         public static string ExePath { get { return Assembly.GetExecutingAssembly().Location; } }
@@ -458,7 +459,7 @@ namespace MihomoAppGuard
             // App Control may refresh two policies and restart two packaged helpers.
             // Keep the pipe connection deadline short while allowing the serialized mutation to finish.
             bool modeInterlock = command.StartsWith("mode-interlock-", StringComparison.Ordinal);
-            int responseTimeout = modeInterlock ? 6000 : (command == "apply" || command == "disable" ? 600000 : 45000);
+            int responseTimeout = modeInterlock ? 6000 : (command == "apply" || command == "disable" ? 600000 : ReadResponseTimeoutMs);
             int connectTimeout = modeInterlock ? 2500 : 30000;
             string reply = AppGuardClient.Send(pipe, json.Serialize(req), ExePath, connectTimeout,
                 responseTimeoutMs: responseTimeout);
@@ -487,7 +488,9 @@ namespace MihomoAppGuard
             var json = new JavaScriptSerializer { MaxJsonLength = AppGuardConstants.MaxFrameBytes };
             string pipe = session ? SessionPipeName : AppGuardConstants.PipeName;
             string request = json.Serialize(new Dictionary<string, object> { { "Command", "status" } });
-            var reply = PolicyJson.ParseValue(AppGuardClient.Send(pipe, request, ExePath, 5000, !session)) as Dictionary<string, object>;
+            string response = AppGuardClient.Send(pipe, request, ExePath, 5000, !session,
+                responseTimeoutMs: ReadResponseTimeoutMs);
+            var reply = PolicyJson.ParseValue(response) as Dictionary<string, object>;
             int port = ProtectedPackageLaunchPort(reply, family);
 
             bool chatgpt = family == "OpenAI.Codex_2p2nqsd0c76g0";
