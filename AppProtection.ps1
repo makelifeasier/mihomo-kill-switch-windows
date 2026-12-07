@@ -312,8 +312,12 @@ $appStepTimer.Add_Tick({
     if ($null -eq $pending) { $appStepTimer.Stop(); return }
     $proc = $pending.Process
     if (!$proc.HasExited) {
-        if (([DateTime]::UtcNow - $pending.Started).TotalSeconds -gt 30) {
+        # The service can still commit a change after the client disconnects.
+        # Let mutating commands return through their own IPC timeout and completion handler.
+        if ($pending.Step.Args[0] -in @('--apply', '--disable')) { return }
+        if (([DateTime]::UtcNow - $pending.Started).TotalSeconds -gt 85) {
             try { $proc.Kill() } catch { }
+            if (!$proc.HasExited) { return }
         } else { return }
     }
     $appStepTimer.Stop()

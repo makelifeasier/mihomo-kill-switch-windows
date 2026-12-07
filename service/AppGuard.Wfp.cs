@@ -448,6 +448,22 @@ namespace MihomoAppGuard
             finally { FwpmEngineClose0(engine); }
         }
 
+        internal static bool ProductFiltersUsePackageTag(string tag)
+        {
+            IntPtr engine = OpenEngine(false);
+            try
+            {
+                var condition = new PlanCondition { Field = PlanField.PackageTag, Tag = tag };
+                foreach (OwnedFilter filter in EnumerateProductFilters(engine))
+                {
+                    byte[] unused;
+                    if (ReadInstalledFilter(engine, filter.Key, null, null, false, condition, out unused)) return true;
+                }
+                return false;
+            }
+            finally { FwpmEngineClose0(engine); }
+        }
+
         public List<Guid> ListProductFilters()
         {
             return WithEngine<List<Guid>>(delegate(IntPtr engine) { return EnumerateOwnedFilterKeys(engine); });
@@ -518,9 +534,12 @@ namespace MihomoAppGuard
             try
             {
                 var filter = (Filter)Marshal.PtrToStructure(filterPtr, typeof(Filter));
-                if (filter.ProviderData.Size != marker.Length || filter.ProviderData.Data == IntPtr.Zero) return false;
-                for (int i = 0; i < marker.Length; i++)
-                    if (Marshal.ReadByte(filter.ProviderData.Data, i) != marker[i]) return false;
+                if (marker != null)
+                {
+                    if (filter.ProviderData.Size != marker.Length || filter.ProviderData.Data == IntPtr.Zero) return false;
+                    for (int i = 0; i < marker.Length; i++)
+                        if (Marshal.ReadByte(filter.ProviderData.Data, i) != marker[i]) return false;
+                }
                 if (identity == null && !dnsClient && tag == null) return true;
                 Guid identityField = dnsClient || tag != null ? FieldUserId : FieldKey(identity.Field);
                 int size = Marshal.SizeOf(typeof(Condition));

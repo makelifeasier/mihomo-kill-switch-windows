@@ -25,7 +25,7 @@ internal static class PackageProcessTags
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     static extern int GetPackageFamilyName(IntPtr process, ref uint length, StringBuilder name);
 
-    internal static void RequireTaggedProcesses(string family, string tag)
+    internal static void RequireTaggedProcesses(string family, string tag, bool restartHelper = true)
     {
         string expected = "POLICYAPPID://" + tag;
         string serviceName = tag == RulePlanner.ChatGptPackageTag ? "CodexSandboxService.OpenAI.Codex" : "CoworkVMService";
@@ -39,7 +39,7 @@ internal static class PackageProcessTags
                 {
                     string[] names = ReadNames(process.Id, family);
                     if (names == null || HasTag(names, expected)) continue;
-                    if (process.Id == servicePid) { restart = true; continue; }
+                    if (restartHelper && process.Id == servicePid) { restart = true; continue; }
                     throw new PolicyException("A running process for " + family + " has no protection tag (PID " +
                         process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) +
                         "). Close the app and its background processes, then apply protection again.");

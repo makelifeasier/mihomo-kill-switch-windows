@@ -96,6 +96,8 @@ namespace MihomoAppGuard
         public Func<RulePlan, IList<byte[]>, bool> HandoverPlanInstalled;
         public Action<bool> ConfigureSystemDns;
         internal Action<string, bool> ConfigurePackageTag;
+        internal Action<string> VerifyPackageTag;
+        internal Action<string> VerifyPackageProcesses;
         internal Action CleanupUnusedPackageTags;
         public Func<int, int, Uri, EgressObserver> ObserverFactory = delegate(int port, int timeout, Uri uri) { return new EgressObserver(port, uri, timeout, null); };
         public int EgressTimeoutMs = 15000;
@@ -299,6 +301,18 @@ namespace MihomoAppGuard
                         return;
                     }
                 }
+                if (options.VerifyPackageTag != null)
+                {
+                    foreach (string family in PackageFamilies(plan))
+                    {
+                        try { options.VerifyPackageTag(family); }
+                        catch
+                        {
+                            try { options.ConfigurePackageTag(family, true); }
+                            catch (Exception ex) { SetError("Package tag policy repair failed for " + family + ": " + ex.Message); }
+                        }
+                    }
+                }
                 if (plan.ProtectSystemDns)
                 {
                     try
@@ -318,6 +332,12 @@ namespace MihomoAppGuard
         public void Apply(AppPolicy requested)
         {
             lock (writeGate) ApplyLocked(requested, "apply");
+        }
+
+        private static IEnumerable<string> PackageFamilies(RulePlan plan)
+        {
+            return plan == null ? Enumerable.Empty<string>() :
+                plan.Identities.Where(identity => identity.PackageFamily != null).Select(identity => identity.PackageFamily);
         }
 
         private void ApplyLocked(AppPolicy requested, string reason)
@@ -361,6 +381,11 @@ namespace MihomoAppGuard
                     lastAppliedUtc = DateTime.UtcNow; warnings = newWarnings;
                 }
                 SetEvent("Service hosting turned off. Protection now lasts only while the session host (tray) runs.");
+                if (options.CleanupUnusedPackageTags != null)
+                {
+                    try { options.CleanupUnusedPackageTags(); }
+                    catch (Exception ex) { SetWarning("Unused package tag cleanup failed: " + ex.Message); }
+                }
                 return;
             }
 
@@ -384,6 +409,10 @@ namespace MihomoAppGuard
             }
             bool previousDns = previousPlan != null && previousPlan.ProtectSystemDns;
             bool rulesReplaced = false, routeChanged = false;
+            var previousFamilies = new HashSet<string>(PackageFamilies(previousPlan), StringComparer.OrdinalIgnoreCase);
+            var nextFamilies = new HashSet<string>(PackageFamilies(plan), StringComparer.OrdinalIgnoreCase);
+            var addedTags = new List<string>();
+            var removedTags = new List<string>();
             try
             {
                 if (previousDns && !next.ProtectSystemDns)
@@ -397,8 +426,19 @@ namespace MihomoAppGuard
                     rulesReplaced = true;
                 }
                 if (options.ConfigurePackageTag != null)
-                    foreach (SelectedIdentity app in next.Applications)
-                        if (app.PackageFamily != null) options.ConfigurePackageTag(app.PackageFamily, true);
+                {
+                    foreach (string family in nextFamilies)
+                    {
+                        // Deployment can succeed before process verification throws.
+                        if (!previousFamilies.Contains(family)) addedTags.Add(family);
+                        options.ConfigurePackageTag(family, true);
+                    }
+                    foreach (string family in previousFamilies.Except(nextFamilies, StringComparer.OrdinalIgnoreCase))
+                    {
+                        removedTags.Add(family);
+                        options.ConfigurePackageTag(family, false);
+                    }
+                }
                 if (next.ProtectSystemDns)
                 {
                     routeChanged = true;
@@ -408,10 +448,11 @@ namespace MihomoAppGuard
             }
             catch (Exception applyError)
             {
-                if (reason == "startup" || (!rulesReplaced && !routeChanged)) throw;
+                if (reason == "startup" || (!rulesReplaced && !routeChanged && addedTags.Count == 0 && removedTags.Count == 0)) throw;
                 string rollback;
                 try
                 {
+                    foreach (string family in removedTags) options.ConfigurePackageTag(family, true);
                     if (routeChanged && !previousDns) options.ConfigureSystemDns(false);
                     if (rulesReplaced)
                     {
@@ -419,7 +460,14 @@ namespace MihomoAppGuard
                         else executor.RemoveAll();
                         rulesReplaced = false;
                     }
+                    var tagErrors = new List<Exception>();
+                    foreach (string family in addedTags)
+                    {
+                        try { options.ConfigurePackageTag(family, false); }
+                        catch (Exception ex) { tagErrors.Add(ex); }
+                    }
                     if (routeChanged && previousDns) options.ConfigureSystemDns(true);
+                    if (tagErrors.Count != 0) throw new AggregateException("Package tag rollback failed.", tagErrors);
                     rollback = "previous rules restored";
                 }
                 catch (Exception rbError)
@@ -463,8 +511,17 @@ namespace MihomoAppGuard
         private void DisableLocked(AppPolicy next)
         {
             bool hadSystemDns = effectivePlan != null && effectivePlan.ProtectSystemDns;
+            lock (stateGate) hadSystemDns |= effective.ProtectSystemDns;
+            string dnsCleanupWarning = null;
             if (hosting == Hosting.Persistent && options.ConfigureSystemDns != null)
-                options.ConfigureSystemDns(false);
+            {
+                try { options.ConfigureSystemDns(false); }
+                catch (Exception ex)
+                {
+                    if (hadSystemDns) throw;
+                    dnsCleanupWarning = "Windows DNS policy cleanup could not be verified: " + ex.Message;
+                }
+            }
             try { executor.RemoveAll(); }
             catch
             {
@@ -490,6 +547,7 @@ namespace MihomoAppGuard
                 dnsRouteVerified = false;
                 lastError = ""; inconsistent = false; lastAppliedUtc = DateTime.UtcNow;
             }
+            if (dnsCleanupWarning != null) SetWarning(dnsCleanupWarning);
             if (options.CleanupUnusedPackageTags != null)
             {
                 try { options.CleanupUnusedPackageTags(); }
@@ -680,6 +738,7 @@ namespace MihomoAppGuard
             bool allVerified = plan != null;
             var selectedImages = new List<string>();
             bool includesPackages = false;
+            bool packageCoverageUnknown = false;
             if (plan != null)
             {
                 for (int i = 0; i < plan.Identities.Count; i++)
@@ -707,9 +766,15 @@ namespace MihomoAppGuard
                             byte[] current = ResolveIdentity(pi.Path, pi.PackageFamily);
                             verified = current.SequenceEqual(installedId);
                             detail = verified ? "Configured identity matches the installed rules." : "Configured identity differs from the installed rules; apply again.";
+                            if (verified && packaged && options.VerifyPackageTag != null)
+                            {
+                                options.VerifyPackageTag(pi.PackageFamily);
+                                if (options.VerifyPackageProcesses != null) options.VerifyPackageProcesses(pi.PackageFamily);
+                            }
                         }
-                        catch (Exception ex) { detail = "Identity could not be resolved: " + ex.Message; }
+                        catch (Exception ex) { verified = false; detail = "Identity could not be verified: " + ex.Message; }
                     }
+                    if (packaged && !verified) packageCoverageUnknown = true;
                     d["Verified"] = verified;
                     d["Detail"] = detail;
                     if (!verified) allVerified = false;
@@ -717,6 +782,11 @@ namespace MihomoAppGuard
                 }
             }
             s["IdentityVerified"] = allVerified;
+            if (packageCoverageUnknown)
+            {
+                s["RulesActive"] = false;
+                if (rulesState == "Active") s["RulesState"] = "PackageIdentityUnverified";
+            }
             s["Identities"] = identities.ToArray();
             if (includesPackages) s["NativeIceAddressPrivacy"] = "APP_CONTROLLED";
 

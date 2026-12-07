@@ -56,7 +56,9 @@ try {
     $rules = @(DnsClient\Get-DnsClientNrptRule)
     $owned = @(Get-LocalOwnedRules $rules)
 
-    if ($enableLoopback) {
+    if ($verifyAbsent) {
+        if ($owned.Count -ne 0) { throw 'An owned local DNS policy remains installed.' }
+    } elseif ($enableLoopback) {
         $step = 'check for a conflicting root DNS policy'
         Assert-NoForeignLocalRoot $rules
         if ($owned.Count -eq 0) {
@@ -107,8 +109,15 @@ try {
 
         public static void SetLoopbackRoute(bool enabled)
         {
-            string script = (enabled ? "$enableLoopback = $true\r\n" : "$enableLoopback = $false\r\n") + Script;
+            string script = "$verifyAbsent = $false\r\n" +
+                (enabled ? "$enableLoopback = $true\r\n" : "$enableLoopback = $false\r\n") + Script;
             RunProtectedPowerShell(script, Success, "Windows DNS policy update", TimeoutMilliseconds);
+        }
+
+        internal static void RequireNoOwnedRoute()
+        {
+            RunProtectedPowerShell("$verifyAbsent = $true\r\n" + Script, Success,
+                "Windows DNS policy removal verification", TimeoutMilliseconds);
         }
 
         internal static void RunProtectedPowerShell(string script, string success, string operation, int timeoutMilliseconds)

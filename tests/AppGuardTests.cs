@@ -377,7 +377,7 @@ namespace MihomoAppGuard.Tests
                 True(!legacy.Filters.Any(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)), "legacy plans do not assume installed tags");
                 RulePlan tagged = RulePlanner.Build(policy, hosting, true);
                 RulePlanner.AssertInvariants(tagged);
-                Equal(6, tagged.Filters.Count(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)), "three tagged filters per selected package");
+                Equal(14, tagged.Filters.Count(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)), "seven tagged filters per selected package");
 
                 foreach (SelectedIdentity app in policy.Applications)
                 {
@@ -397,6 +397,14 @@ namespace MihomoAppGuard.Tests
                     Equal(SimVerdict.Permit, PlanSimulator.Classify(tagged, request), "tag alone permits protected TCP endpoint");
                     request.RemotePort++;
                     Equal(SimVerdict.Block, PlanSimulator.Classify(tagged, request), "tag blocks other loopback ports");
+                    foreach (PlanLayer layer in new[] { PlanLayer.RecvAcceptV4, PlanLayer.RecvAcceptV6 })
+                    {
+                        request.Layer = layer;
+                        request.Loopback = false;
+                        Equal(SimVerdict.Block, PlanSimulator.Classify(tagged, request), "tag blocks non-loopback receive/accept");
+                        request.Loopback = true;
+                        Equal(SimVerdict.Permit, PlanSimulator.Classify(tagged, request), "tag permits loopback receive/accept");
+                    }
                     request.PackageTag = "UnrelatedTag";
                     Equal(SimVerdict.NoMatch, PlanSimulator.Classify(tagged, request), "unselected app unaffected");
                 }
@@ -688,14 +696,19 @@ namespace MihomoAppGuard.Tests
             var sockets = new FakeSockets();
             bool fail = true;
             bool rulePrecededTag = false;
+            bool tagInstalled = false;
             var settings = new EngineOptions {
                 PathFacts = Facts(),
                 ConfigurePackageTag = delegate(string family, bool enabled) {
                     Equal(Family, family, "deploy only the selected family");
-                    True(enabled, "applying a policy installs the tag");
+                    tagInstalled = enabled;
+                    if (!enabled) return;
                     rulePrecededTag = executor.Installed.Filters.Any(f =>
                         f.Conditions.Any(c => c.Field == PlanField.PackageTag));
                     if (fail) throw new InvalidOperationException("test deployment error");
+                },
+                VerifyPackageTag = delegate {
+                    if (!tagInstalled) throw new InvalidOperationException("test missing App Control policy");
                 }
             };
             using (var supervisor = new ProxySupervisor(sockets, Path.Combine(tempRoot, "tag-policy-run")))
@@ -708,6 +721,7 @@ namespace MihomoAppGuard.Tests
                 selected.Applications.Add(new SelectedIdentity { PackageFamily = Family });
                 Throws<PolicyException>(() => engine.Apply(selected), "tag deployment failure");
                 True(rulePrecededTag, "tag-aware WFP filter precedes the policy install");
+                True(!tagInstalled, "a partially installed tag is removed on rollback");
                 Equal(fingerprint, executor.Installed.PolicyFingerprint, "previous rules restored");
                 True(!executor.Installed.Filters.Any(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)),
                     "failed policy leaves no new network rules");
@@ -715,6 +729,15 @@ namespace MihomoAppGuard.Tests
                 engine.Apply(selected);
                 True(executor.Installed.Filters.Any(f => f.Conditions.Any(c => c.Field == PlanField.PackageTag)),
                     "retry commits the tag-aware plan");
+                True((bool)engine.BuildStatus()["RulesActive"], "verified package policy is active");
+                tagInstalled = false;
+                var status = engine.BuildStatus();
+                Equal("PackageIdentityUnverified", (string)status["RulesState"], "missing tag is visible");
+                True(!(bool)status["RulesActive"] && !(bool)status["IdentityVerified"], "missing tag cannot report coverage");
+                engine.SelfHeal();
+                True(tagInstalled && (bool)engine.BuildStatus()["RulesActive"], "self-heal restores missing App Control policy");
+                engine.Apply(original);
+                True(!tagInstalled, "removing a package from an enabled policy removes its tag");
             }
         }
 

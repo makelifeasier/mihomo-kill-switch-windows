@@ -296,8 +296,17 @@ namespace MihomoKillSwitchSetup
             Controls.Add(cancelBtn);
         }
 
+        private bool installing;
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (installing) e.Cancel = true;
+        }
+
         private async void OnInstallClick(object sender, EventArgs e)
         {
+            if (installing) return;
             if (finished)
             {
                 if (chkLaunch.Checked) LaunchTray(installedDir);
@@ -335,6 +344,7 @@ namespace MihomoKillSwitchSetup
             Timer spin = new Timer { Interval = 25 };
             spin.Tick += (ts, te) => ring.Step(12f);
             spin.Start();
+            installing = true;
 
             try
             {
@@ -369,6 +379,7 @@ namespace MihomoKillSwitchSetup
             }
             finally
             {
+                installing = false;
                 spin.Dispose();
             }
         }
@@ -726,7 +737,7 @@ namespace MihomoKillSwitchSetup
 
         internal static void CheckProtectionOffBeforeInstall()
         {
-            CheckProtectionOffBeforeInstall(ReadWfpSublayerActive);
+            CheckProtectionOffBeforeInstall(() => ReadWfpSublayerActive(true));
         }
 
         internal static void CheckProtectionOffBeforeInstall(Func<bool> readProtectionActive)
@@ -739,7 +750,7 @@ namespace MihomoKillSwitchSetup
             }
         }
 
-        private static bool ReadWfpSublayerActive()
+        private static bool ReadWfpSublayerActive(bool includeSession = false)
         {
             IntPtr eng = IntPtr.Zero;
             uint openResult = FwpmEngineOpen0(null, 10, IntPtr.Zero, IntPtr.Zero, out eng);
@@ -751,7 +762,7 @@ namespace MihomoKillSwitchSetup
             {
                 Guid slotA = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdca");
                 Guid slotB = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdcb");
-                foreach (Guid g in new[] { slotA, slotB })
+                foreach (Guid g in includeSession ? new[] { slotA, slotB, AppProtectionSublayers[1] } : new[] { slotA, slotB })
                 {
                     Guid k = g;
                     IntPtr sub = IntPtr.Zero;
@@ -798,6 +809,54 @@ namespace MihomoKillSwitchSetup
                 return false;
             }
             finally { FwpmEngineClose0(eng); }
+        }
+
+        private static bool ReadOwnedDnsRoutePresent()
+        {
+            const string script = @"
+$ErrorActionPreference = 'Stop'
+Import-Module ([IO.Path]::Combine($PSHOME, 'Modules', 'DnsClient', 'DnsClient.psd1'))
+$owned = @(DnsClient\Get-DnsClientNrptRule | Where-Object {
+    $_.DisplayName -ceq 'Mihomo App Guard loopback DNS' -and
+    $_.Comment -ceq 'MihomoAppGuard SystemDnsPolicy 65ef8eca-b338-43c1-834d-c4a2224c4028'
+})
+if ($owned.Count) { [Console]::WriteLine('PRESENT') } else { [Console]::WriteLine('ABSENT') }
+";
+            string directory = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0");
+            var start = new ProcessStartInfo {
+                FileName = Path.Combine(directory, "powershell.exe"),
+                Arguments = "-NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+                    Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script)),
+                WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            start.EnvironmentVariables["PSModulePath"] = Path.Combine(directory, "Modules");
+            try
+            {
+                using (Process process = Process.Start(start))
+                {
+                    if (process == null) throw new InvalidOperationException("Could not start Windows PowerShell.");
+                    var stdout = process.StandardOutput.ReadToEndAsync();
+                    var stderr = process.StandardError.ReadToEndAsync();
+                    if (!process.WaitForExit(12000))
+                    {
+                        try { process.Kill(); } catch (InvalidOperationException) { }
+                        throw new InvalidOperationException("DNS policy inspection timed out.");
+                    }
+                    if (!Task.WaitAll(new Task[] { stdout, stderr }, 2000) || process.ExitCode != 0)
+                        throw new InvalidOperationException("DNS policy inspection failed.");
+                    string output = stdout.Result.Trim();
+                    if (output == "PRESENT") return true;
+                    if (output == "ABSENT") return false;
+                    throw new InvalidOperationException("Unexpected DNS policy inspection result.");
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(L10n.IsZh
+                    ? "无法确认应用保护的 DNS 路由已清理。请运行紧急恢复后重试卸载。"
+                    : "Could not confirm cleanup of the Application Protection DNS route. Run emergency recovery before retrying uninstall.", ex);
+            }
         }
 
         // These IDs are also used by the service's PackageTagPolicy. Check even when
@@ -935,7 +994,7 @@ namespace MihomoKillSwitchSetup
                 if (status != ServiceControllerStatus.StartPending) service.Start();
 
                 var watch = Stopwatch.StartNew();
-                while (watch.Elapsed < TimeSpan.FromSeconds(20))
+                while (watch.Elapsed < TimeSpan.FromSeconds(305))
                 {
                     service.Refresh();
                     status = service.Status;
@@ -1082,6 +1141,26 @@ namespace MihomoKillSwitchSetup
 
         private static void RunUninstallWorker(string argInstallDir)
         {
+            try { PerformUninstall(argInstallDir); }
+            finally
+            {
+                string selfExe = Assembly.GetExecutingAssembly().Location;
+                string selfDir = Path.GetDirectoryName(selfExe);
+                if (!string.IsNullOrEmpty(selfDir) &&
+                    Path.GetFileName(selfExe).Equals("mks-uninst.exe", StringComparison.OrdinalIgnoreCase) &&
+                    Path.GetFileName(selfDir).StartsWith("MihomoKillSwitch-Uninstall-", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool fileScheduled = MoveFileEx(selfExe, null, 4);
+                    bool dirScheduled = MoveFileEx(selfDir, null, 4);
+                    if (!fileScheduled || !dirScheduled)
+                        MessageBox.Show("Could not schedule cleanup of the temporary uninstall worker:\n" + selfDir,
+                            L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+        }
+
+        private static void PerformUninstall(string argInstallDir)
+        {
             System.Threading.Thread.Sleep(500);
             string hklmDir = null;
             using (RegistryKey key = Registry.LocalMachine.OpenSubKey(UninstallRegPath))
@@ -1108,7 +1187,7 @@ namespace MihomoKillSwitchSetup
             {
                 CheckAppGuardServiceLocation(installDir);
                 globalRulesPresent = ReadWfpSublayerActive();
-                appRulesPresent = ReadAppProtectionObjectsPresent() || ReadPackageTagPoliciesPresent();
+                appRulesPresent = ReadAppProtectionObjectsPresent() || ReadPackageTagPoliciesPresent() || ReadOwnedDnsRoutePresent();
             }
             catch (InvalidOperationException ex)
             {
@@ -1242,36 +1321,7 @@ namespace MihomoKillSwitchSetup
             }
 
             try { if (Directory.GetFileSystemEntries(installDir).Length == 0) Directory.Delete(installDir, false); } catch { }
-            List<string> rebootPending = new List<string>();
-            List<string> rebootFailed = new List<string>();
-            try
-            {
-                string selfExe = Assembly.GetExecutingAssembly().Location;
-                string selfDir = Path.GetDirectoryName(selfExe);
-                if (MoveFileEx(selfExe, null, 4))
-                    rebootPending.Add(selfExe);
-                else
-                    rebootFailed.Add(selfExe + " (Win32 error " + Marshal.GetLastWin32Error() + ")");
-
-                if (!string.IsNullOrEmpty(selfDir) && Path.GetFileName(selfDir).StartsWith("MihomoKillSwitch-Uninstall-", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (MoveFileEx(selfDir, null, 4))
-                        rebootPending.Add(selfDir);
-                    else
-                        rebootFailed.Add(selfDir + " (Win32 error " + Marshal.GetLastWin32Error() + ")");
-                }
-            }
-            catch (Exception ex)
-            {
-                rebootFailed.Add(ex.Message);
-            }
-
-            string msg = L10n.UninstallDone;
-            if (rebootPending.Count > 0)
-                msg += "\n\nScheduled for cleanup on reboot:\n" + string.Join("\n", rebootPending.ToArray());
-            if (rebootFailed.Count > 0)
-                msg += "\n\nFailed to schedule reboot cleanup (remove manually):\n" + string.Join("\n", rebootFailed.ToArray());
-            MessageBox.Show(msg, L10n.UninstallTitle, MessageBoxButtons.OK, rebootFailed.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+            MessageBox.Show(L10n.UninstallDone, L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
     }
 }

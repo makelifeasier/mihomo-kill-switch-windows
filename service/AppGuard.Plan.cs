@@ -181,6 +181,10 @@ namespace MihomoAppGuard
                         Num(PlanField.Protocol, TcpProtocol), Num(PlanField.RemotePort, port));
                     Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV4, PlanAction.Block, 1, tag + " tagged IPv4 block", tagged);
                     Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.ConnectV6, PlanAction.Block, 1, tag + " tagged IPv6 block", tagged);
+                    Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Permit, 13, tag + " tagged IPv4 loopback accept", tagged, Loop());
+                    Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV4, PlanAction.Block, 1, tag + " tagged IPv4 accept block", tagged);
+                    Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Permit, 13, tag + " tagged IPv6 loopback accept", tagged, Loop());
+                    Add(plan, hosting, PlanIdentityKind.Selected, i, rule++, PlanLayer.RecvAcceptV6, PlanAction.Block, 1, tag + " tagged IPv6 accept block", tagged);
                 }
             }
 
@@ -278,11 +282,15 @@ namespace MihomoAppGuard
                     }
                     if (c.Field == PlanField.PackageTag)
                     {
+                        bool taggedAccept = f.Layer == PlanLayer.RecvAcceptV4 || f.Layer == PlanLayer.RecvAcceptV6;
                         if (c.IdentitySlot < 0 || c.IdentitySlot >= plan.Identities.Count ||
                             c.Tag != PackageTagForFamily(plan.Identities[c.IdentitySlot].PackageFamily) ||
-                            (f.Layer != PlanLayer.ConnectV4 && f.Layer != PlanLayer.ConnectV6))
+                            (!taggedAccept && f.Layer != PlanLayer.ConnectV4 && f.Layer != PlanLayer.ConnectV6))
                             throw new InvalidOperationException("Unexpected package tag condition: " + f.Name);
-                        if (f.Action == PlanAction.Permit &&
+                        if (taggedAccept && f.Action == PlanAction.Permit &&
+                            (f.Conditions.Count != 2 || !f.Conditions.Exists(x => x.Field == PlanField.LoopbackFlag)))
+                            throw new InvalidOperationException("Unsafe package tag accept: " + f.Name);
+                        if (!taggedAccept && f.Action == PlanAction.Permit &&
                             (f.Layer != PlanLayer.ConnectV4 || f.Conditions.Count != 5 ||
                              !f.Conditions.Exists(x => x.Field == PlanField.LoopbackFlag) ||
                              !f.Conditions.Exists(x => x.Field == PlanField.RemoteAddressV4 && x.Address != null &&

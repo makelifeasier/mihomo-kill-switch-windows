@@ -86,10 +86,32 @@ if ($install) {
 
         internal static void CleanupAll(bool verifyOnly)
         {
+            ForEachPolicy(policy => policy.RunPolicyCommand(false, false, verifyOnly));
+        }
+
+        internal static void CleanupUnused()
+        {
+            ForEachPolicy(policy => policy.RemoveIfUnused());
+        }
+
+        internal void RemoveIfUnused()
+        {
+            if (!WfpRuleExecutor.ProductFiltersUsePackageTag(Tag)) SetInstalled(false);
+        }
+
+        private static void ForEachPolicy(Action<PackageTagPolicy> action)
+        {
             // Older Windows versions without CiTool cannot have policies deployed by this product.
             if (!File.Exists(Path.Combine(Environment.SystemDirectory, "CiTool.exe"))) return;
+            var failures = new System.Collections.Generic.List<Exception>();
             foreach (string family in new[] { "OpenAI.Codex_2p2nqsd0c76g0", "Claude_pzs8sxrjxfjjc" })
-                new PackageTagPolicy(family).RunPolicyCommand(false, false, verifyOnly);
+            {
+                try { action(new PackageTagPolicy(family)); }
+                catch (Exception ex) { failures.Add(ex); }
+            }
+            if (failures.Count != 0)
+                throw new InvalidOperationException("Package tag policy cleanup incomplete: " +
+                    string.Join("; ", failures.ConvertAll(ex => ex.Message).ToArray()));
         }
 
         internal void VerifyInstalled()
@@ -122,7 +144,8 @@ if ($install) {
                     "\r\n$verify = " + (verify ? "$true" : "$false") +
                     "\r\n$requireAbsent = " + (requireAbsent ? "$true" : "$false") + "\r\n";
                 SystemDnsPolicy.RunProtectedPowerShell(inputs + PolicyCommand, "MIHOMO_APP_GUARD_TAG_OK",
-                    "Windows package tag policy update", 90000);
+                    verify ? "Windows package tag policy verification" : "Windows package tag policy update",
+                    verify ? 10000 : 90000);
             }
             finally
             {

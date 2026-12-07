@@ -30,6 +30,8 @@ namespace MihomoAppGuard
 
         protected override void OnStart(string[] args)
         {
+            // Two package policy commands and their helper restarts can outlast the default SCM wait hint.
+            RequestAdditionalTime(300000);
             // Take ownership of the machine-state directory before reading anything from it.
             FilePolicyStore.EnsureProtectedDirectory(FilePolicyStore.DefaultDirectory);
             HostParts parts = Program.CreateHost(Hosting.Persistent);
@@ -76,14 +78,19 @@ namespace MihomoAppGuard
             var options = new EngineOptions {
                 InstallRoot = InstallRoot,
                 HandoverPlanInstalled = IsPlanInstalled,
-                CleanupUnusedPackageTags = delegate {
-                    if (!WfpRuleExecutor.AnyProductObjectsPresent()) PackageTagPolicy.CleanupAll(false);
-                },
+                CleanupUnusedPackageTags = PackageTagPolicy.CleanupUnused,
                 ConfigurePackageTag = delegate(string family, bool enabled) {
                     var tag = new PackageTagPolicy(family);
-                    tag.SetInstalled(enabled);
-                    if (enabled) PackageProcessTags.RequireTaggedProcesses(tag.Family, tag.Tag);
+                    if (enabled)
+                    {
+                        tag.SetInstalled(true);
+                        PackageProcessTags.RequireTaggedProcesses(tag.Family, tag.Tag);
+                    }
+                    else tag.RemoveIfUnused();
                 },
+                VerifyPackageTag = family => new PackageTagPolicy(family).VerifyInstalled(),
+                VerifyPackageProcesses = family => PackageProcessTags.RequireTaggedProcesses(
+                    family, RulePlanner.PackageTagForFamily(family), false),
                 ConfigureSystemDns = hosting == Hosting.Persistent ? (Action<bool>)SystemDnsPolicy.SetLoopbackRoute : null
             };
             var store = new FilePolicyStore(PolicyPath) { UntrustedWriter = FileTrust.UntrustedWriter };
@@ -176,7 +183,7 @@ namespace MihomoAppGuard
             // verify-now can run a 15 s egress check plus a first-hop check; leave room for both.
             // App Control may refresh two policies and restart two packaged helpers.
             // Keep the pipe connection deadline short while allowing the serialized mutation to finish.
-            int responseTimeout = command == "apply" || command == "disable" ? 270000 : 30000;
+            int responseTimeout = command == "apply" || command == "disable" ? 600000 : 45000;
             string reply = AppGuardClient.Send(pipe, json.Serialize(req), ExePath, 30000,
                 responseTimeoutMs: responseTimeout);
             Console.WriteLine(reply);
@@ -313,15 +320,26 @@ namespace MihomoAppGuard
                 Console.Error.WriteLine("policy: could not mark disabled; rules retained: " + ex.Message);
                 return 1;
             }
-            try
-            {
-                SystemDnsPolicy.SetLoopbackRoute(false);
+            if (!TryEmergencyCleanup("DNS route", () => SystemDnsPolicy.SetLoopbackRoute(false))) exit = 1;
+            bool rulesRemoved = TryEmergencyCleanup("WFP rules", delegate {
                 foreach (string line in WfpRuleExecutor.EmergencyRemove()) Console.WriteLine(line);
-                PackageTagPolicy.CleanupAll(false);
-            }
-            catch (Exception ex) { Console.Error.WriteLine("cleanup: " + ex.Message + " (safe to retry)"); exit = 1; }
+                if (WfpRuleExecutor.AnyProductObjectsPresent()) throw new InvalidOperationException("Product WFP objects remain.");
+            });
+            if (!rulesRemoved) exit = 1;
+            // If rules remain, removing their package identity tags could create a direct path.
+            if (rulesRemoved && !TryEmergencyCleanup("package tags", () => PackageTagPolicy.CleanupAll(false))) exit = 1;
             Console.WriteLine(exit == 0 ? "EMERGENCY_REMOVE_OK" : "EMERGENCY_REMOVE_INCOMPLETE");
             return exit;
+        }
+
+        private static bool TryEmergencyCleanup(string step, Action cleanup)
+        {
+            try { cleanup(); return true; }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(step + ": " + ex.Message + " (safe to retry)");
+                return false;
+            }
         }
 
         private static int UninstallCheck()
@@ -329,10 +347,14 @@ namespace MihomoAppGuard
             bool present = WfpRuleExecutor.AnyProductObjectsPresent();
             if (!present)
             {
-                try { PackageTagPolicy.CleanupAll(true); }
+                try
+                {
+                    PackageTagPolicy.CleanupAll(true);
+                    SystemDnsPolicy.RequireNoOwnedRoute();
+                }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine("Package tag cleanup could not be verified: " + ex.Message);
+                    Console.Error.WriteLine("Application protection cleanup could not be verified: " + ex.Message);
                     return 3;
                 }
             }
@@ -372,7 +394,11 @@ namespace MihomoAppGuard
                         parent.WaitForExit();
                     }
                 }
-                finally { singleton.ReleaseMutex(); }
+                finally
+                {
+                    try { PackageTagPolicy.CleanupUnused(); }
+                    finally { singleton.ReleaseMutex(); }
+                }
             }
             return 0;
         }
