@@ -500,7 +500,7 @@ public sealed partial class ClashKillSwitch : IDisposable
         finally { FwpmEngineClose0(engine); }
     }
 
-    private static readonly Guid RuleBoundary = new Guid("a5f91ee7-942d-48c3-967f-304ceffbab02");
+    internal static readonly Guid RuleBoundary = new Guid("a5f91ee7-942d-48c3-967f-304ceffbab02");
     private static readonly Guid NextHopInterface = new Guid("93ae8f5b-7f6f-4719-98c8-14e97429ef04");
     private static readonly Guid ArrivalInterface = new Guid("618a9b6d-386b-4136-ad6e-b51587cfb1cd");
     private static readonly Guid[] RuleBoundaryLayers = { ConnectV4, ConnectV6 };
@@ -514,11 +514,75 @@ public sealed partial class ClashKillSwitch : IDisposable
         return new Guid(bytes);
     }
 
+    internal const int RuleAppGuardHopSlots = 4;
+
+    internal static Guid RuleAppGuardHopKey(int slot, bool dynamic = false)
+    {
+        if (slot < 0 || slot >= RuleAppGuardHopSlots) throw new ArgumentOutOfRangeException("slot");
+        return RuleBoundaryFilter(32 + slot + (dynamic ? RuleAppGuardHopSlots : 0));
+    }
+
+    private static bool RuleFilterExists(IntPtr engine, Guid key)
+    {
+        IntPtr filter;
+        uint result = FwpmFilterGetByKey0(engine, ref key, out filter);
+        if (result == 0x80320003) return false;
+        Check(result, "Read Rule boundary filter key");
+        FwpmFreeMemory0(ref filter);
+        return true;
+    }
+
+    internal static bool RuleBoundaryEnabled(IntPtr engine)
+    {
+        return RuleFilterExists(engine, RuleBoundaryFilter(RuleFiltersPerLayer - 1));
+    }
+
+    private static bool SessionRuleHopsPresent(IntPtr engine)
+    {
+        for (int i = 0; i < RuleAppGuardHopSlots; i++)
+            if (RuleFilterExists(engine, RuleAppGuardHopKey(i, true))) return true;
+        return false;
+    }
+
+    private static bool RuleBoundaryHasObjects(IntPtr engine)
+    {
+        if (!SublayerExists(engine, RuleBoundary)) return false;
+        for (int i = 0; i < RuleBoundaryLayers.Length * (RuleFiltersPerLayer + 1); i++)
+            if (RuleFilterExists(engine, RuleBoundaryFilter(i))) return true;
+        for (int i = 0; i < RuleAppGuardHopSlots; i++)
+            if (RuleFilterExists(engine, RuleAppGuardHopKey(i))) return true;
+        return false;
+    }
+
     public static bool RuleBoundaryHasObjects()
     {
         IntPtr engine;
         Check(FwpmEngineOpen0(null, 10, IntPtr.Zero, IntPtr.Zero, out engine), "Read Rule protection sublayer");
-        try { return SublayerExists(engine, RuleBoundary); }
+        try { return RuleBoundaryHasObjects(engine); }
+        finally { FwpmEngineClose0(engine); }
+    }
+
+    internal static void PruneInactiveRuleBoundary()
+    {
+        IntPtr engine;
+        Check(FwpmEngineOpen0(null, 10, IntPtr.Zero, IntPtr.Zero, out engine), "Open inactive Rule boundary");
+        try
+        {
+            if (!SublayerExists(engine, RuleBoundary) || RuleBoundaryHasObjects(engine) || SessionRuleHopsPresent(engine)) return;
+            Check(FwpmTransactionBegin0(engine, 0), "Begin inactive Rule boundary cleanup");
+            bool committed = false;
+            try
+            {
+                if (SublayerExists(engine, RuleBoundary) && !RuleBoundaryHasObjects(engine) && !SessionRuleHopsPresent(engine))
+                {
+                    Guid key = RuleBoundary;
+                    Check(FwpmSubLayerDeleteByKey0(engine, ref key), "Remove inactive Rule sublayer");
+                }
+                Check(FwpmTransactionCommit0(engine), "Commit inactive Rule boundary cleanup");
+                committed = true;
+            }
+            finally { if (!committed) FwpmTransactionAbort0(engine); }
+        }
         finally { FwpmEngineClose0(engine); }
     }
 
@@ -562,7 +626,7 @@ public sealed partial class ClashKillSwitch : IDisposable
     }
 
     public static void SetRuleBoundary(bool enabled, uint index, string coreImage, string relayImage = null,
-        IPAddress relayAddress = null, ushort relayPort = 0, byte relayProtocol = 0)
+        IPAddress relayAddress = null, ushort relayPort = 0, byte relayProtocol = 0, Action<IntPtr> addApplicationHops = null)
     {
         const uint persistent = 1;
         IntPtr engine = IntPtr.Zero, luidMemory = IntPtr.Zero, coreId = IntPtr.Zero, dhcpId = IntPtr.Zero, relayId = IntPtr.Zero;
@@ -588,7 +652,8 @@ public sealed partial class ClashKillSwitch : IDisposable
             try
             {
                 Guid key = RuleBoundary;
-                if (SublayerExists(engine, key))
+                bool sublayerPresent = SublayerExists(engine, key);
+                if (sublayerPresent)
                 {
                     for (int i = 0; i < RuleBoundaryLayers.Length * (RuleFiltersPerLayer + 1); i++)
                     {
@@ -596,15 +661,26 @@ public sealed partial class ClashKillSwitch : IDisposable
                         uint result = FwpmFilterDeleteByKey0(engine, ref filter);
                         if (result != 0x80320003) Check(result, "Remove Rule boundary filter");
                     }
-                    Check(FwpmSubLayerDeleteByKey0(engine, ref key), "Remove Rule boundary sublayer");
+                    for (int i = 0; i < RuleAppGuardHopSlots; i++)
+                    {
+                        Guid filter = RuleAppGuardHopKey(i);
+                        uint result = FwpmFilterDeleteByKey0(engine, ref filter);
+                        if (result != 0x80320003) Check(result, "Remove application first-hop permit from Rule boundary");
+                    }
+                    // Session-owned permits can only be deleted by their own WFP connection.
+                    if (!enabled && !SessionRuleHopsPresent(engine))
+                        Check(FwpmSubLayerDeleteByKey0(engine, ref key), "Remove Rule boundary sublayer");
                 }
                 if (enabled)
                 {
-                    var sublayer = new Sublayer {
-                        Key = key, Flags = persistent, Weight = SwitchSublayerWeight,
-                        Display = new Display { Name = "Clash Kill Switch Rule egress boundary" }
-                    };
-                    Check(FwpmSubLayerAdd0(engine, ref sublayer, IntPtr.Zero), "Add Rule boundary sublayer");
+                    if (!sublayerPresent)
+                    {
+                        var sublayer = new Sublayer {
+                            Key = key, Flags = persistent, Weight = SwitchSublayerWeight,
+                            Display = new Display { Name = "Clash Kill Switch Rule egress boundary" }
+                        };
+                        Check(FwpmSubLayerAdd0(engine, ref sublayer, IntPtr.Zero), "Add Rule boundary sublayer");
+                    }
                     for (int i = 0; i < RuleBoundaryLayers.Length; i++)
                     {
                         Guid layer = RuleBoundaryLayers[i];
@@ -644,6 +720,7 @@ public sealed partial class ClashKillSwitch : IDisposable
                             Match(Protocol, MatchEqual, TypeUint8, new IntPtr(relayProtocol)),
                             Match(RemotePort, MatchEqual, TypeUint16, new IntPtr(relayPort)));
                     }
+                    if (addApplicationHops != null) addApplicationHops(engine);
                 }
                 Check(FwpmTransactionCommit0(engine), "Commit Rule protection transaction");
                 committed = true;

@@ -925,6 +925,19 @@ namespace MihomoAppGuard
                     }
                     break;
                 }
+                case "sync-rule-boundary":
+                    if (!mayMutate || hosting != Hosting.Session)
+                        return PipeServer.Error("access_denied", "An elevated local session owner is required.");
+                    lock (writeGate)
+                    {
+                        RulePlan plan;
+                        List<byte[]> ids;
+                        lock (stateGate) { plan = effectivePlan; ids = effectiveAppIds; }
+                        if (plan != null && !executor.Inspect(plan).Complete)
+                            executor.Replace(plan, ids);
+                    }
+                    reply["Ok"] = true;
+                    return reply;
                 case "verify-now":
                     RunFirstHopCheck();
                     RunEgressCheck();

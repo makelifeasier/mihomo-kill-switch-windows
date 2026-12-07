@@ -344,6 +344,7 @@ namespace MihomoAppGuard
                     Marshal.Copy(marker, 0, markerPtr, marker.Length);
                     var providerData = new ByteBlob { Size = (uint)marker.Length, Data = markerPtr };
                     foreach (PlanFilter f in plan.Filters) AddFilter(engine, plan, f, identityAppIds, providerKeyPtr, providerData, native);
+                    AddApplicationRuleFirstHops(engine, hosting);
                     Check(FwpmTransactionCommit0(engine), "Commit application policy");
                     committed = true;
                 }
@@ -354,6 +355,71 @@ namespace MihomoAppGuard
                 }
                 return true;
             });
+        }
+
+        // Called inside the WFP transaction that installs either the application's original filters
+        // or the Rule-mode boundary. The original and the restricted permit cannot drift on a failed commit.
+        internal static void AddApplicationRuleFirstHops(IntPtr engine)
+        {
+            AddApplicationRuleFirstHops(engine, Hosting.Persistent);
+        }
+
+        private static void AddApplicationRuleFirstHops(IntPtr engine, Hosting owner)
+        {
+            if (!ClashKillSwitch.RuleBoundaryEnabled(engine)) return;
+            bool session = owner == Hosting.Session;
+            for (int slot = 0; slot < ClashKillSwitch.RuleAppGuardHopSlots; slot++)
+            {
+                Guid key = ProductKeys.FilterKey(owner, PlanIdentityKind.ProtectedProxy, 0, slot);
+                IntPtr value;
+                uint result = FwpmFilterGetByKey0(engine, ref key, out value);
+                if (result == FilterNotFound) continue;
+                Check(result, "Read application first hop for Rule mode");
+                try
+                {
+                    var source = (Filter)Marshal.PtrToStructure(value, typeof(Filter));
+                    if (!IsApplicationFirstHop(source, owner)) continue;
+                    source.Key = ClashKillSwitch.RuleAppGuardHopKey(slot, session);
+                    source.Sublayer = ClashKillSwitch.RuleBoundary;
+                    source.Display = new DisplayData { Name = "Rule application first hop" };
+                    source.Id = 0;
+                    source.EffectiveWeight = new Value();
+                    Check(FwpmFilterAdd0(engine, ref source, IntPtr.Zero, IntPtr.Zero), "Add application first hop in Rule mode");
+                }
+                finally { FwpmFreeMemory0(ref value); }
+            }
+        }
+
+        private static bool IsApplicationFirstHop(Filter filter, Hosting owner)
+        {
+            bool session = owner == Hosting.Session;
+            Guid sublayer = session ? ProductKeys.SessionSublayer : ProductKeys.PersistentSublayer;
+            Guid provider = session ? ProductKeys.SessionProvider : ProductKeys.PersistentProvider;
+            uint lifetime = session ? 0 : PersistentFlag;
+            bool ipv4 = filter.Layer == LayerConnectV4;
+            if (filter.Sublayer != sublayer || (!ipv4 && filter.Layer != LayerConnectV6) ||
+                filter.Action.Type != ActionPermit || filter.ConditionCount != 4 || filter.Conditions == IntPtr.Zero ||
+                (filter.Flags & (PersistentFlag | ClearActionRight | FilterFlagDisabled)) != lifetime ||
+                filter.ProviderKey == IntPtr.Zero ||
+                (Guid)Marshal.PtrToStructure(filter.ProviderKey, typeof(Guid)) != provider)
+                return false;
+
+            int size = Marshal.SizeOf(typeof(Condition));
+            var expected = new[] { FieldAppId, FieldRemoteAddress, FieldProtocol, FieldRemotePort };
+            var types = new[] { TypeByteBlob, ipv4 ? TypeV4AddrMask : TypeV6AddrMask, TypeUint8, TypeUint16 };
+            for (int i = 0; i < expected.Length; i++)
+            {
+                var condition = (Condition)Marshal.PtrToStructure(IntPtr.Add(filter.Conditions, size * i), typeof(Condition));
+                if (condition.Field != expected[i] || condition.Match != MatchEqual || condition.Value.Type != types[i] ||
+                    condition.Value.Data == IntPtr.Zero)
+                    return false;
+                if (i == 1 && (ipv4 ? unchecked((uint)Marshal.ReadInt32(condition.Value.Data, 4)) != UInt32.MaxValue
+                    : Marshal.ReadByte(condition.Value.Data, 16) != 128))
+                    return false;
+                if (i == 2 && condition.Value.Data.ToInt32() != RulePlanner.TcpProtocol && condition.Value.Data.ToInt32() != RulePlanner.UdpProtocol)
+                    return false;
+            }
+            return true;
         }
 
         public void RemoveAll()
@@ -382,6 +448,13 @@ namespace MihomoAppGuard
             if (r != 0 && r != SublayerNotFound) throw new WfpException("Delete application sublayer", r);
             r = FwpmProviderDeleteByKey0(engine, ref provider);
             if (r != 0 && r != ProviderNotFound) throw new WfpException("Delete application provider", r);
+        }
+
+        internal static bool SessionPlanExists()
+        {
+            IntPtr engine = OpenEngine(false);
+            try { return SublayerExists(engine, ProductKeys.SessionSublayer); }
+            finally { FwpmEngineClose0(engine); }
         }
 
         /// <summary>
@@ -478,6 +551,14 @@ namespace MihomoAppGuard
                 state.ProviderPresent = ProviderExists(engine, ProviderKey);
                 // A filter BFE reports as disabled is not enforcing anything; count it as missing so self-heal re-adds it.
                 var present = new HashSet<Guid>(EnumerateOwnedFilterKeys(engine, true));
+                bool ruleBoundary = ClashKillSwitch.RuleBoundaryEnabled(engine);
+                bool session = hosting == Hosting.Session;
+                var ruleHops = new HashSet<Guid>();
+                for (int slot = 0; slot < ClashKillSwitch.RuleAppGuardHopSlots; slot++)
+                {
+                    Guid key = ClashKillSwitch.RuleAppGuardHopKey(slot, session);
+                    if (present.Remove(key)) ruleHops.Add(key);
+                }
                 byte[] marker = expected != null ? PolicyMarker(expected) : null;
                 var expectedKeys = new HashSet<Guid>();
                 if (expected != null)
@@ -501,6 +582,18 @@ namespace MihomoAppGuard
                             continue;
                         }
 
+                        if (ruleBoundary && f.Action == PlanAction.Permit && f.Conditions.Count == 4)
+                        {
+                            for (int slot = 0; slot < ClashKillSwitch.RuleAppGuardHopSlots; slot++)
+                            {
+                                if (f.Key != ProductKeys.FilterKey(hosting, PlanIdentityKind.ProtectedProxy, 0, slot)) continue;
+                                Guid mirror = ClashKillSwitch.RuleAppGuardHopKey(slot, session);
+                                byte[] mirrorId;
+                                if (!ruleHops.Remove(mirror) || !ReadInstalledFilter(engine, mirror, marker, identity, false, null, out mirrorId) ||
+                                    mirrorId == null || appId == null || !System.Linq.Enumerable.SequenceEqual(mirrorId, appId))
+                                    state.MissingKeys.Add(f.Key);
+                            }
+                        }
                         state.PresentKeys.Add(f.Key);
                         if (identity != null)
                         {
@@ -514,6 +607,10 @@ namespace MihomoAppGuard
                     }
                 }
                 foreach (Guid k in present) if (!expectedKeys.Contains(k)) state.UnexpectedKeys.Add(k);
+                // When Rule is off, a session can still own soft permits in the neutral container.
+                // They must not make the independent application's original rules appear inactive.
+                if (ruleBoundary || !session)
+                    foreach (Guid k in ruleHops) state.UnexpectedKeys.Add(k);
                 return state;
             });
         }

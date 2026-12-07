@@ -715,6 +715,7 @@ namespace MihomoKillSwitchSetup
         [DllImport("fwpuclnt.dll")] private static extern uint FwpmEngineOpen0(string s, uint auth, IntPtr id, IntPtr sess, out IntPtr engine);
         [DllImport("fwpuclnt.dll")] private static extern uint FwpmEngineClose0(IntPtr engine);
         [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerGetByKey0(IntPtr engine, ref Guid key, out IntPtr sublayer);
+        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
         [DllImport("fwpuclnt.dll")] private static extern void FwpmFreeMemory0(ref IntPtr mem);
 
         [STAThread]
@@ -822,6 +823,14 @@ namespace MihomoKillSwitchSetup
                     if (result == 0 && sub != IntPtr.Zero)
                     {
                         FwpmFreeMemory0(ref sub);
+                        if (g == ruleBoundary)
+                        {
+                            // WFP refuses to delete a sublayer referenced by even one active filter.
+                            // This only collects the empty container left by an exited dynamic session.
+                            uint cleanup = FwpmSubLayerDeleteByKey0(eng, ref k);
+                            if (cleanup == 0 || cleanup == 0x80320007) continue;
+                            if (cleanup != 0x8032000A) throw ProtectionStatusUnavailable(cleanup);
+                        }
                         return true;
                     }
                     if (result != 0x80320007)

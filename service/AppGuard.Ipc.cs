@@ -115,8 +115,8 @@ namespace MihomoAppGuard
 
     public sealed class PipeServer : IDisposable
     {
-        private static readonly string[] MutatingCommands = { "apply", "disable", "verify-now", "get-policy", "mode-interlock-hold", "mode-interlock-conflict", "mode-interlock-stage", "mode-interlock-confirm", "mode-interlock-off" };
-        private static readonly string[] KnownCommands = { "status", "apply", "disable", "verify-now", "get-policy", "mode-interlock-hold", "mode-interlock-conflict", "mode-interlock-stage", "mode-interlock-confirm", "mode-interlock-off", "mode-interlock-status" };
+        private static readonly string[] MutatingCommands = { "apply", "disable", "verify-now", "get-policy", "sync-rule-boundary", "mode-interlock-hold", "mode-interlock-conflict", "mode-interlock-stage", "mode-interlock-confirm", "mode-interlock-off" };
+        private static readonly string[] KnownCommands = { "status", "apply", "disable", "verify-now", "get-policy", "sync-rule-boundary", "mode-interlock-hold", "mode-interlock-conflict", "mode-interlock-stage", "mode-interlock-confirm", "mode-interlock-off", "mode-interlock-status" };
 
         private readonly string pipeName;
         private readonly IRequestHandler handler;

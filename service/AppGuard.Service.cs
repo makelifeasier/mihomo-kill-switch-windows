@@ -128,7 +128,7 @@ namespace MihomoAppGuard
             string relayJson = relayStore.Load();
             if (relayJson == null)
             {
-                ClashKillSwitch.SetRuleBoundary(true, interfaceIndex, core);
+                ClashKillSwitch.SetRuleBoundary(true, interfaceIndex, core, addApplicationHops: WfpRuleExecutor.AddApplicationRuleFirstHops);
             }
             else
             {
@@ -150,10 +150,29 @@ namespace MihomoAppGuard
                     throw new PolicyException("The configured Rule relay is not pinned to an approved executable and endpoint.");
 
                 ClashKillSwitch.SetRuleBoundary(true, interfaceIndex, core, image, address, port,
-                    protocol == "tcp" ? (byte)6 : (byte)17);
+                    protocol == "tcp" ? (byte)6 : (byte)17, WfpRuleExecutor.AddApplicationRuleFirstHops);
             }
             if (!ClashKillSwitch.RuleBoundaryVerified())
                 throw new InvalidOperationException("The Rule egress boundary could not be verified.");
+        }
+
+        private static bool SyncSessionRuleBoundary()
+        {
+            if (!WfpRuleExecutor.SessionPlanExists()) return true;
+            try
+            {
+                string result = AppGuardClient.Send(Program.SessionPipeName, "{\"Command\":\"sync-rule-boundary\"}",
+                    Program.ExePath, 500, responseTimeoutMs: 2500);
+                var reply = PolicyJson.ParseValue(result) as Dictionary<string, object>;
+                object ok;
+                return reply != null && reply.TryGetValue("Ok", out ok) && ok is bool && (bool)ok;
+            }
+            catch (Exception)
+            {
+                // The new Rule boundary still blocks the session proxy if its owner is busy or has exited.
+                // The session's regular integrity check retries the reconciliation.
+                return false;
+            }
         }
 
         private static void RemoveRuleBoundary()
@@ -194,6 +213,7 @@ namespace MihomoAppGuard
 
                 Dictionary<string, object> policy = null;
                 bool awaitingGlobal = false;
+                bool? sessionRuleBoundaryReady = null;
                 switch (command)
                 {
                     case "mode-interlock-stage":
@@ -243,6 +263,7 @@ namespace MihomoAppGuard
                         {
                             RequireHeld();
                             InstallRuleBoundary(request);
+                            sessionRuleBoundaryReady = SyncSessionRuleBoundary();
                         }
                         else if (ClashKillSwitch.RuleBoundaryHasObjects())
                         {
@@ -278,6 +299,7 @@ namespace MihomoAppGuard
                 return new Dictionary<string, object> {
                     { "Ok", true }, { "Held", ClashKillSwitch.PersistentModeHoldVerified() },
                     { "AwaitingGlobal", awaitingGlobal },
+                    { "SessionRuleBoundaryReady", sessionRuleBoundaryReady },
                     { "RuleBoundary", ClashKillSwitch.RuleBoundaryVerified() },
                     { "Claude", protectedHosts != null && protectedHosts.Count != 0 },
                     { "Mode", Value(policy, "mode") }
@@ -610,6 +632,7 @@ namespace MihomoAppGuard
                 {
                     PackageTagPolicy.CleanupAll(true);
                     SystemDnsPolicy.RequireNoOwnedRoute();
+                    ClashKillSwitch.PruneInactiveRuleBoundary();
                 }
                 catch (Exception ex)
                 {
