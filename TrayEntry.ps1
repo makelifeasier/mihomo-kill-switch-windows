@@ -58,7 +58,7 @@ try {
     $clientLocalPath = Join-Path $PSScriptRoot 'client.local.json'
     if (Test-Path -LiteralPath $clientLocalPath) { $targets += $clientLocalPath }
     # Optional Application Protection components are loaded or executed elevated when present.
-    foreach ($optional in @('AppProtection.ps1', 'MihomoAppGuard.exe')) {
+    foreach ($optional in @('AppProtection.ps1', 'MihomoAppGuard.exe', 'managed-core.sha256')) {
         $optionalPath = Join-Path $PSScriptRoot $optional
         if (Test-Path -LiteralPath $optionalPath) { $targets += $optionalPath }
     }

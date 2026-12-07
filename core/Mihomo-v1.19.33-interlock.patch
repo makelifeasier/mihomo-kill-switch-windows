@@ -1,0 +1,553 @@
+diff --git a/hub/hub.go b/hub/hub.go
+index 29ddd2e61cf56fed59518b60b3d12641ec3016b7..67388f93c67eb9c384d679a96990e5ea48206781 100644
+--- a/hub/hub.go
++++ b/hub/hub.go
+@@ -101,6 +101,5 @@ func Parse(configBytes []byte, options ...Option) error {
+ 		option(cfg)
+ 	}
+ 
+-	ApplyConfig(cfg)
+-	return nil
++	return route.ApplyInterlockedStartup(cfg, func() { ApplyConfig(cfg) })
+ }
+diff --git a/hub/route/configs.go b/hub/route/configs.go
+index 75c275630c2b0204caa6190a150278216c80d9fe..cc948b0c4bbaa9c69ccc75f7c01d33ad5484d006 100644
+--- a/hub/route/configs.go
++++ b/hub/route/configs.go
+@@ -339,6 +339,17 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	interlockMutation.Lock()
++	defer interlockMutation.Unlock()
++	policy, policyErr := readModePolicy()
++	if policyErr != nil {
++		allowInterlockMutation(w, r, policyErr, false)
++		return
++	}
++	if !allowInterlockMutation(w, r, checkModeInterlockPatch(general), general.Mode != nil && *general.Mode != tunnel.Mode()) {
++		return
++	}
++
+ 	if general.AllowLan != nil {
+ 		listener.SetAllowLan(*general.AllowLan)
+ 	}
+@@ -399,6 +410,13 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
+ 		resolver.DisableIPv6 = !*general.IPv6
+ 	}
+ 
++	if general.Mode != nil {
++		if err := confirmModeInterlock(policy); err != nil {
++			render.Status(r, http.StatusServiceUnavailable)
++			render.JSON(w, r, newError(err.Error()))
++			return
++		}
++	}
+ 	render.NoContent(w, r)
+ }
+ 
+@@ -449,7 +467,23 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}
+ 
++	interlockMutation.Lock()
++	defer interlockMutation.Unlock()
++	policy, policyErr := readModePolicy()
++	if policyErr != nil {
++		allowInterlockMutation(w, r, policyErr, false)
++		return
++	}
++	if !allowInterlockMutation(w, r, CheckModeInterlock(cfg), true) {
++		return
++	}
++
+ 	executor.ApplyConfig(cfg, force)
++	if err := confirmModeInterlock(policy); err != nil {
++		render.Status(r, http.StatusServiceUnavailable)
++		render.JSON(w, r, newError(err.Error()))
++		return
++	}
+ 	render.NoContent(w, r)
+ }
+ 
+diff --git a/hub/route/mode_interlock.go b/hub/route/mode_interlock.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed4337bfe5c6dbdf0d958b72f47d887e800e0d3f
+--- /dev/null
++++ b/hub/route/mode_interlock.go
+@@ -0,0 +1,287 @@
++package route
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"sync"
++	"time"
++
++	"github.com/metacubex/chi/render"
++	"github.com/metacubex/http"
++	"github.com/metacubex/mihomo/config"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/listener"
++	"github.com/metacubex/mihomo/rules/common"
++	"github.com/metacubex/mihomo/rules/wrapper"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++// Test overrides are process-scoped. The serviced Windows core uses ProgramData.
++// The service writes the policy and broker path in the administrator-owned directory.
++const interlockPolicyPath = "MIHOMO_KILLSWITCH_INTERLOCK_POLICY"
++const interlockBrokerPath = "MIHOMO_KILLSWITCH_INTERLOCK_BROKER"
++
++var interlockMutation sync.Mutex
++
++type modePolicy struct {
++	Generation  string   `json:"generation"`
++	Broker      string   `json:"broker"`
++	Mode        string   `json:"mode"`
++	ClaudeHosts []string `json:"claudeHosts"`
++}
++
++func readModePolicy() (modePolicy, error) {
++	explicitPath := os.Getenv(interlockPolicyPath)
++	path := explicitPath
++	if path == "" && runtime.GOOS == "windows" {
++		if programData := os.Getenv("ProgramData"); filepath.IsAbs(programData) {
++			path = filepath.Join(programData, "MihomoKillSwitch", "mode-interlock.json")
++		}
++	}
++	if path == "" {
++		return modePolicy{}, nil
++	}
++	raw, err := os.ReadFile(path)
++	if explicitPath == "" && os.IsNotExist(err) {
++		return modePolicy{}, nil
++	}
++	if err != nil {
++		return modePolicy{}, errors.New("ClashKill mode policy unavailable")
++	}
++	var policy modePolicy
++	if err = json.Unmarshal(raw, &policy); err != nil {
++		return modePolicy{}, errors.New("invalid ClashKill mode policy")
++	}
++	if policy.Mode == "off" && len(policy.ClaudeHosts) == 0 {
++		return modePolicy{}, nil
++	}
++	if (policy.Mode != "global" && policy.Mode != "rule") ||
++		(policy.Mode == "global" && len(policy.ClaudeHosts) != 0) {
++		return modePolicy{}, errors.New("invalid ClashKill mode policy")
++	}
++	return policy, nil
++}
++
++func (p modePolicy) authorize(mode tunnel.TunnelMode, tun bool, rules []C.Rule) error {
++	if p.Mode == "" {
++		return nil
++	}
++	if p.Mode != mode.String() {
++		return errors.New("ClashKill mode mismatch: select protection mode before changing Clash Verge")
++	}
++	if !tun {
++		return errors.New("ClashKill mode policy requires TUN")
++	}
++	if len(rules) < len(p.ClaudeHosts) {
++		return errors.New("ClashKill Claude reject prefix is missing")
++	}
++	for index, suffix := range p.ClaudeHosts {
++		rule := rules[index]
++		if rule.RuleType() != C.DomainSuffix || rule.Payload() != suffix || rule.Adapter() != "REJECT" {
++			return errors.New("ClashKill Claude reject prefix is missing or misordered")
++		}
++		if wrapper, ok := rule.(C.RuleWrapper); ok && wrapper.IsDisabled() {
++			return errors.New("ClashKill Claude reject rule is disabled")
++		}
++	}
++	return nil
++}
++
++// Mark generated rules so a policy change can remove only the overlay, even
++// when the original profile independently rejects the same domain.
++type claudeInterlockRule struct{ C.RuleWrapper }
++
++func (p modePolicy) applyClaudePrefix(rules []C.Rule) []C.Rule {
++	prefix := make([]C.Rule, 0, len(p.ClaudeHosts)+len(rules))
++	for _, suffix := range p.ClaudeHosts {
++		rule := wrapper.NewRuleWrapper(common.NewDomainSuffix(suffix, "REJECT"))
++		prefix = append(prefix, claudeInterlockRule{rule})
++	}
++	for _, rule := range rules {
++		if _, generated := rule.(claudeInterlockRule); !generated {
++			prefix = append(prefix, rule)
++		}
++	}
++	return prefix
++}
++
++func reconcileModeInterlock(w http.ResponseWriter, r *http.Request) {
++	interlockMutation.Lock()
++	defer interlockMutation.Unlock()
++	policy, err := readModePolicy()
++	if err != nil {
++		allowInterlockMutation(w, r, err, false)
++		return
++	}
++	overlay := policy.applyClaudePrefix(tunnel.Rules())
++	if !allowInterlockMutation(w, r, policy.authorize(tunnel.Mode(), listener.LastTunConf.Enable, overlay), true) {
++		return
++	}
++	tunnel.ReplaceRuleList(overlay)
++	if err := confirmModeInterlock(policy); err != nil {
++		render.Status(r, http.StatusServiceUnavailable)
++		render.JSON(w, r, newError(err.Error()))
++		return
++	}
++	render.NoContent(w, r)
++}
++
++// CheckModeInterlock adds the optional product rules on every parsed startup
++// or reload, then verifies the full configuration before publishing it.
++func CheckModeInterlock(cfg *config.Config) error {
++	policy, err := readModePolicy()
++	if err != nil {
++		return err
++	}
++	cfg.Rules = policy.applyClaudePrefix(cfg.Rules)
++	return policy.authorize(cfg.General.Mode, cfg.General.Tun.Enable, cfg.Rules)
++}
++
++// ApplyInterlockedStartup holds the network before a protected core publishes
++// listeners and acknowledges the same generation only after TUN is up.
++func ApplyInterlockedStartup(cfg *config.Config, apply func()) error {
++	interlockMutation.Lock()
++	defer interlockMutation.Unlock()
++	policy, err := readModePolicy()
++	if err != nil {
++		return err
++	}
++	if policy.Mode != "" {
++		cfg.Rules = policy.applyClaudePrefix(cfg.Rules)
++		decision := policy.authorize(cfg.General.Mode, cfg.General.Tun.Enable, cfg.Rules)
++		if err := requestModeHold(decision != nil); err != nil {
++			return err
++		}
++		if decision != nil {
++			return decision
++		}
++	}
++	apply()
++	return confirmModeInterlock(policy)
++}
++
++func getModeInterlockCapability(w http.ResponseWriter, r *http.Request) {
++	policy, err := readModePolicy()
++	if err != nil {
++		render.Status(r, http.StatusServiceUnavailable)
++		render.JSON(w, r, newError(err.Error()))
++		return
++	}
++	render.JSON(w, r, render.M{
++		"version": 1,
++		"mode":    policy.Mode,
++		"claude":  len(policy.ClaudeHosts) != 0,
++	})
++}
++
++func checkModeInterlockPatch(general *configSchema) error {
++	policy, err := readModePolicy()
++	if err != nil {
++		return err
++	}
++	mode := tunnel.Mode()
++	if general.Mode != nil {
++		mode = *general.Mode
++	}
++	tun := listener.LastTunConf.Enable
++	if general.Tun != nil {
++		tun = general.Tun.Enable
++	}
++	return policy.authorize(mode, tun, tunnel.Rules())
++}
++
++func checkInterlockRuleChanges(changes map[int]bool) error {
++	policy, err := readModePolicy()
++	if err != nil {
++		return err
++	}
++	for index, disabled := range changes {
++		if disabled && index >= 0 && index < len(policy.ClaudeHosts) {
++			return errors.New("ClashKill Claude reject rules cannot be disabled")
++		}
++	}
++	return nil
++}
++
++type interlockReply struct {
++	Ok             bool
++	Held           bool
++	AwaitingGlobal bool
++}
++
++func callModeBroker(broker string, arguments ...string) (interlockReply, error) {
++	if !filepath.IsAbs(broker) || filepath.Base(broker) != "MihomoAppGuard.exe" {
++		return interlockReply{}, errors.New("ClashKill mode broker is not configured")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	output, err := exec.CommandContext(ctx, broker, arguments...).Output()
++	if err != nil {
++		return interlockReply{}, errors.New("ClashKill mode broker request failed")
++	}
++	var reply interlockReply
++	if json.Unmarshal(output, &reply) != nil || !reply.Ok {
++		return interlockReply{}, errors.New("ClashKill mode broker did not confirm the request")
++	}
++	return reply, nil
++}
++
++var requestModeHold = func(conflict bool) error {
++	policy, _ := readModePolicy()
++	broker := policy.Broker
++	if broker == "" {
++		broker = os.Getenv(interlockBrokerPath)
++	}
++	verb := "--mode-interlock-hold"
++	if conflict {
++		verb = "--mode-interlock-conflict"
++	}
++	reply, err := callModeBroker(broker, verb)
++	if err != nil || !reply.Held {
++		return errors.New("ClashKill did not confirm the network hold")
++	}
++	return nil
++}
++
++// The service releases only the generation consumed before the mutation began.
++func confirmModeInterlock(policy modePolicy) error {
++	if policy.Mode == "" || policy.Generation == "" {
++		return nil
++	}
++	if err := policy.authorize(tunnel.Mode(), listener.LastTunConf.Enable, tunnel.Rules()); err != nil {
++		return err
++	}
++	reply, err := callModeBroker(policy.Broker, "--mode-interlock-confirm", policy.Mode, policy.Generation)
++	if err == nil && policy.Mode == "global" && reply.Held && reply.AwaitingGlobal {
++		// The controller can enter Global while the network stays blocked for the tray handoff.
++		return nil
++	}
++	if err != nil || reply.Held {
++		return errors.New("ClashKill did not confirm release of the network hold")
++	}
++	return nil
++}
++
++// A mode change cannot take effect until the service confirms the packet hold.
++// A denied mutation still requests the hold to disconnect and surface the mismatch.
++func allowInterlockMutation(w http.ResponseWriter, r *http.Request, decision error, needsHold bool) bool {
++	active, err := readModePolicy()
++	if (active.Mode != "" || err != nil) && (decision != nil || needsHold) {
++		if err := requestModeHold(decision != nil); err != nil {
++			render.Status(r, http.StatusServiceUnavailable)
++			render.JSON(w, r, newError(err.Error()))
++			return false
++		}
++	}
++	if decision != nil {
++		render.Status(r, http.StatusConflict)
++		render.JSON(w, r, newError(decision.Error()))
++		return false
++	}
++	return true
++}
+diff --git a/hub/route/mode_interlock_test.go b/hub/route/mode_interlock_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e67886de323ea39940928a776d8ade28de281cb1
+--- /dev/null
++++ b/hub/route/mode_interlock_test.go
+@@ -0,0 +1,133 @@
++package route
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/http/httptest"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/rules/common"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++func TestClashKillModePolicy(t *testing.T) {
++	claude := modePolicy{Mode: "rule", ClaudeHosts: []string{"claude.ai", "anthropic.com"}}
++	prefix := []C.Rule{
++		common.NewDomainSuffix("claude.ai", "REJECT"),
++		common.NewDomainSuffix("anthropic.com", "REJECT"),
++	}
++	for _, check := range []struct {
++		name   string
++		policy modePolicy
++		mode   tunnel.TunnelMode
++		tun    bool
++		rules  []C.Rule
++		ok     bool
++	}{
++		{"legacy unchanged", modePolicy{}, tunnel.Direct, false, nil, true},
++		{"global matched", modePolicy{Mode: "global"}, tunnel.Global, true, nil, true},
++		{"global rejects unauthorized rule", modePolicy{Mode: "global"}, tunnel.Rule, true, nil, false},
++		{"rule refuses global", claude, tunnel.Global, true, prefix, false},
++		{"rule refuses direct", claude, tunnel.Direct, true, prefix, false},
++		{"rule refuses missing tun", claude, tunnel.Rule, false, prefix, false},
++		{"claude rule present", claude, tunnel.Rule, true, prefix, true},
++		{"claude rule removed", claude, tunnel.Rule, true, prefix[1:], false},
++		{"claude rule reordered", claude, tunnel.Rule, true, []C.Rule{prefix[1], prefix[0]}, false},
++	} {
++		t.Run(check.name, func(t *testing.T) {
++			err := check.policy.authorize(check.mode, check.tun, check.rules)
++			if (err == nil) != check.ok {
++				t.Fatalf("authorize result = %v, wanted success = %v", err, check.ok)
++			}
++		})
++	}
++}
++
++func TestClashKillRequiredRulesCannotBeDisabled(t *testing.T) {
++	file := filepath.Join(t.TempDir(), "interlock.json")
++	if err := os.WriteFile(file, []byte("{\"mode\":\"rule\",\"claudeHosts\":[\"claude.ai\",\"anthropic.com\"]}"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(interlockPolicyPath, file)
++	if err := checkInterlockRuleChanges(map[int]bool{1: true}); err == nil {
++		t.Fatal("protected rule disable should fail")
++	}
++	if err := checkInterlockRuleChanges(map[int]bool{0: false, 4: true}); err != nil {
++		t.Fatal(err)
++	}
++
++	t.Setenv(interlockPolicyPath, file+".missing")
++	err := checkInterlockRuleChanges(nil)
++	if err == nil || !strings.Contains(err.Error(), "unavailable") {
++		t.Fatalf("missing policy should fail closed, got %v", err)
++	}
++}
++
++func TestClashKillConfigurationRoutesRefuseBeforeMutation(t *testing.T) {
++	policyPath := filepath.Join(t.TempDir(), "interlock.json")
++	if err := os.WriteFile(policyPath, []byte("{\"mode\":\"global\"}"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(interlockPolicyPath, policyPath)
++
++	originalHold := requestModeHold
++	calls := 0
++	requestModeHold = func(bool) error { calls++; return nil }
++	t.Cleanup(func() { requestModeHold = originalHold })
++
++	previous := tunnel.Mode()
++	tunnel.SetMode(tunnel.Global)
++	t.Cleanup(func() { tunnel.SetMode(previous) })
++
++	patch := httptest.NewRequest("PATCH", "/configs", strings.NewReader("{\"mode\":\"rule\"}"))
++	result := httptest.NewRecorder()
++	patchConfigs(result, patch)
++	if result.Code != 409 || tunnel.Mode() != tunnel.Global {
++		t.Fatalf("PATCH applied unauthorized mode: HTTP %d, mode=%s", result.Code, tunnel.Mode())
++	}
++
++	reload := httptest.NewRequest("PUT", "/configs", strings.NewReader("{\"payload\":\"mode: rule\\n\"}"))
++	result = httptest.NewRecorder()
++	updateConfigs(result, reload)
++	if result.Code != 409 || tunnel.Mode() != tunnel.Global {
++		t.Fatalf("PUT applied unauthorized mode: HTTP %d, mode=%s", result.Code, tunnel.Mode())
++	}
++	if calls != 2 {
++		t.Fatalf("expected a synchronous hold for each denied mutation, got %d", calls)
++	}
++
++	requestModeHold = func(bool) error { return errors.New("test broker unavailable") }
++	patch = httptest.NewRequest("PATCH", "/configs", strings.NewReader("{\"mode\":\"rule\"}"))
++	result = httptest.NewRecorder()
++	patchConfigs(result, patch)
++	if result.Code != 503 || tunnel.Mode() != tunnel.Global {
++		t.Fatalf("an unconfirmed hold allowed mutation: HTTP %d, mode=%s", result.Code, tunnel.Mode())
++	}
++}
++
++func TestClashKillProfileReloadKeepsClaudePrefix(t *testing.T) {
++	policy := modePolicy{Mode: "rule", ClaudeHosts: []string{"claude.ai", "anthropic.com"}}
++	originalOrdinary := common.NewDomainSuffix("ordinary.invalid", "DIRECT")
++	differentOrdinary := common.NewDomainSuffix("ordinary-second.invalid", "DIRECT")
++	for _, ordinary := range []C.Rule{originalOrdinary, differentOrdinary} {
++		profile := []C.Rule{ordinary, common.NewDomainSuffix("claude.ai", "REJECT")}
++		rules := policy.applyClaudePrefix(profile)
++		if len(rules) != 4 || rules[2] != ordinary || rules[3] != profile[1] {
++			t.Fatal("Claude policy modified the underlying profile")
++		}
++		replaced := policy.applyClaudePrefix(rules)
++		if len(replaced) != 4 || replaced[2] != ordinary {
++			t.Fatal("reconciling the overlay accumulated generated rules")
++		}
++		restored := (modePolicy{}).applyClaudePrefix(replaced)
++		if len(restored) != 2 || restored[0] != profile[0] || restored[1] != profile[1] {
++			t.Fatal("disabling the overlay removed or reordered original rules")
++		}
++		if err := policy.authorize(tunnel.Rule, true, rules); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
+diff --git a/hub/route/rules.go b/hub/route/rules.go
+index 04ba15c296539c079f1f3f2e8a0abded3a72b446..bb97b46f61c559a6c954b0a95d894b5dacfcbdff 100644
+--- a/hub/route/rules.go
++++ b/hub/route/rules.go
+@@ -82,6 +82,14 @@ func disableRules(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	interlockMutation.Lock()
++	defer interlockMutation.Unlock()
++	if err := checkInterlockRuleChanges(payload); err != nil {
++		render.Status(r, http.StatusConflict)
++		render.JSON(w, r, newError(err.Error()))
++		return
++	}
++
+ 	if len(payload) != 0 {
+ 		rules := tunnel.Rules()
+ 		for index, disabled := range payload {
+diff --git a/hub/route/server.go b/hub/route/server.go
+index 6d37d4802bfe4e5caef8fc224479a1225c38ab8e..eda08f4c44a51d2796da0381d0646633f430eac5 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -125,6 +125,8 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+ 		r.Get("/traffic", traffic)
+ 		r.Get("/memory", memory)
+ 		r.Get("/version", version)
++		r.Get("/clashkill-interlock", getModeInterlockCapability)
++		r.Post("/clashkill-interlock", reconcileModeInterlock)
+ 		r.Mount("/configs", configRouter())
+ 		r.Mount("/proxies", proxyRouter())
+ 		r.Mount("/group", groupRouter())
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -211,6 +211,13 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[strin
+ 	configMux.Unlock()
+ }
+ 
++// ReplaceRuleList publishes a policy overlay without rebuilding providers or sub-rules.
++func ReplaceRuleList(newRules []C.Rule) {
++	configMux.Lock()
++	rules = newRules
++	configMux.Unlock()
++}
++
+ // Proxies return all proxies
+ func Proxies() map[string]C.Proxy {
+ 	return proxies

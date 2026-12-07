@@ -18,6 +18,7 @@ namespace MihomoAppGuard
     {
         private AppGuardEngine engine;
         private PipeServer server;
+        private ModeTransitionBroker modeBroker;
         private IRuleExecutor executor;
 
         public AppGuardService()
@@ -37,8 +38,10 @@ namespace MihomoAppGuard
             HostParts parts = Program.CreateHost(Hosting.Persistent);
             executor = parts.Executor;
             engine = parts.Engine;
+            modeBroker = new ModeTransitionBroker(engine);
+            modeBroker.ProtectGlobalServiceTransition(false);
             engine.Start(true);
-            server = new PipeServer(AppGuardConstants.PipeName, engine, new ElevatedAdminAuthorizer(), AppGuardConstants.RequestTimeoutMs);
+            server = new PipeServer(AppGuardConstants.PipeName, modeBroker, new ElevatedAdminAuthorizer(), AppGuardConstants.RequestTimeoutMs);
             server.Start();
         }
 
@@ -49,9 +52,168 @@ namespace MihomoAppGuard
         // Protected applications fail closed until the service starts again or a user disables protection.
         private void Shutdown()
         {
+            if (modeBroker != null) { modeBroker.ProtectGlobalServiceTransition(true); modeBroker = null; }
             if (server != null) { server.Dispose(); server = null; }
             if (engine != null) { engine.Dispose(); engine = null; }
             if (executor != null) { executor.Dispose(); executor = null; }
+        }
+    }
+
+    internal sealed class ModeTransitionBroker : IRequestHandler
+    {
+        private static readonly string[] ClaudeHosts = {
+            "claude.ai", "claude.com", "anthropic.com", "api.anthropic.com", "anthropic.auth0.com",
+            "claudeusercontent.com", "claudemcpcontent.com", "clau.de", "claude.app", "claude.dev", "ant.dev"
+        };
+
+        private readonly IRequestHandler applications;
+        private readonly FilePolicyStore store;
+        private readonly object modeLock = new object();
+        private bool shuttingDown;
+
+        public ModeTransitionBroker(IRequestHandler applications)
+        {
+            this.applications = applications;
+            string path = Path.Combine(FilePolicyStore.DefaultDirectory, "mode-interlock.json");
+            store = new FilePolicyStore(path) { UntrustedWriter = FileTrust.UntrustedWriter };
+        }
+
+        private static string Value(Dictionary<string, object> data, string key)
+        {
+            object item;
+            return data != null && data.TryGetValue(key, out item) ? item as string : null;
+        }
+
+        private static void RequireHeld()
+        {
+            if (!ClashKillSwitch.PersistentModeHoldVerified()) ClashKillSwitch.SetPersistentModeHold(true);
+            if (!ClashKillSwitch.PersistentModeHoldVerified())
+                throw new InvalidOperationException("Could not verify the mode interlock in WFP.");
+        }
+
+        internal void ProtectGlobalServiceTransition(bool stopping)
+        {
+            lock (modeLock)
+            {
+                shuttingDown = stopping;
+                Dictionary<string, object> policy;
+                try { policy = ReadPolicy(); }
+                catch (PolicyException)
+                {
+                    RequireHeld();
+                    return;
+                }
+                if (Value(policy, "mode") == "global" && (stopping || !ClashKillSwitch.HasGlobalPacketPolicy()))
+                    RequireHeld();
+            }
+        }
+
+        private void StorePolicy(Dictionary<string, object> policy)
+        {
+            store.Save(new JavaScriptSerializer().Serialize(policy));
+        }
+
+        private Dictionary<string, object> ReadPolicy()
+        {
+            string current = store.Load();
+            if (current == null) return null;
+
+            var parsed = PolicyJson.ParseValue(current) as Dictionary<string, object>;
+            if (parsed == null) throw new PolicyException("Invalid mode interlock policy.");
+            return parsed;
+        }
+
+        public Dictionary<string, object> Handle(string command, Dictionary<string, object> request, bool mayMutate, string caller)
+        {
+            if (!command.StartsWith("mode-interlock-", StringComparison.Ordinal))
+                return applications.Handle(command, request, mayMutate, caller);
+
+            lock (modeLock)
+            {
+                if (command != "mode-interlock-status")
+                {
+                    if (shuttingDown) return PipeServer.Error("service_stopping", "Mode protection is stopping and will keep its network hold.");
+                    if (!mayMutate) return PipeServer.Error("access_denied", "An elevated caller is required.");
+                }
+
+                Dictionary<string, object> policy = null;
+                bool awaitingGlobal = false;
+                switch (command)
+                {
+                    case "mode-interlock-stage":
+                        string mode = Value(request, "Mode");
+                        object enableClaude;
+                        bool claude = request.TryGetValue("Claude", out enableClaude) && enableClaude is bool && (bool)enableClaude;
+                        if ((mode != "global" && mode != "rule") || (mode == "global" && claude))
+                            return PipeServer.Error("invalid_mode", "Claude protection is only available under Rule protection.");
+                        RequireHeld();
+                        policy = new Dictionary<string, object> {
+                            { "mode", mode },
+                            { "generation", Guid.NewGuid().ToString("N") },
+                            { "broker", Program.ExePath },
+                            { "claudeHosts", claude ? ClaudeHosts : new string[0] }
+                        };
+                        StorePolicy(policy);
+                        break;
+                    case "mode-interlock-hold":
+                        RequireHeld();
+                        break;
+                    case "mode-interlock-conflict":
+                        RequireHeld();
+                        policy = ReadPolicy();
+                        if (policy != null)
+                        {
+                            // A late confirmation from a rejected mutation must not open this hold.
+                            policy["generation"] = Guid.NewGuid().ToString("N");
+                            StorePolicy(policy);
+                        }
+                        break;
+                    case "mode-interlock-confirm":
+                        policy = ReadPolicy();
+                        string generation = Value(request, "Generation");
+                        if (policy == null || String.IsNullOrEmpty(generation) ||
+                            !String.Equals(generation, Value(policy, "generation"), StringComparison.Ordinal) ||
+                            !String.Equals(Value(request, "Mode"), Value(policy, "mode"), StringComparison.Ordinal))
+                            return PipeServer.Error("stale_mode", "This confirmation does not match the current protective transition.");
+
+                        if (Value(policy, "mode") == "global" && !ClashKillSwitch.HasGlobalPacketPolicy())
+                        {
+                            RequireHeld();
+                            awaitingGlobal = true;
+                            break;
+                        }
+
+                        policy["generation"] = Guid.NewGuid().ToString("N");
+                        StorePolicy(policy);
+                        ClashKillSwitch.SetPersistentModeHold(false);
+                        if (ClashKillSwitch.ModeInterlockHasObjects())
+                            return PipeServer.Error("hold_remains", "The mode interlock is still installed.");
+                        break;
+                    case "mode-interlock-off":
+                        RequireHeld();
+                        policy = new Dictionary<string, object> { { "mode", "off" }, { "claudeHosts", new string[0] } };
+                        StorePolicy(policy);
+                        ClashKillSwitch.SetPersistentModeHold(false);
+                        if (ClashKillSwitch.ModeInterlockHasObjects())
+                            return PipeServer.Error("hold_remains", "The mode interlock is still installed.");
+                        break;
+                    case "mode-interlock-status":
+                        policy = ReadPolicy();
+                        break;
+                    default:
+                        return PipeServer.Error("unknown_command", "Unknown mode interlock command.");
+                }
+
+                object rawHosts;
+                var protectedHosts = policy != null && policy.TryGetValue("claudeHosts", out rawHosts)
+                    ? rawHosts as System.Collections.IList : null;
+                return new Dictionary<string, object> {
+                    { "Ok", true }, { "Held", ClashKillSwitch.PersistentModeHoldVerified() },
+                    { "AwaitingGlobal", awaitingGlobal },
+                    { "Claude", protectedHosts != null && protectedHosts.Count != 0 },
+                    { "Mode", Value(policy, "mode") }
+                };
+            }
         }
     }
 
@@ -141,6 +303,20 @@ namespace MihomoAppGuard
                         extra["Policy"] = PolicyJson.ParseValue(File.ReadAllText(args[1], Encoding.UTF8));
                         return Client("apply", extra, Has(args, "--session"));
                     }
+                    case "--mode-interlock-hold": return Client("mode-interlock-hold", null, false);
+                    case "--mode-interlock-status": return Client("mode-interlock-status", null, false);
+                    case "--mode-interlock-off": return Client("mode-interlock-off", null, false);
+                    case "--mode-interlock-conflict": return Client("mode-interlock-conflict", null, false);
+                    case "--mode-interlock-stage":
+                        if (args.Length < 2 || args.Length > 3 || (args.Length == 3 && args[2] != "--claude")) return Usage();
+                        return Client("mode-interlock-stage", new Dictionary<string, object> { { "Mode", args[1] }, { "Claude", args.Length == 3 } }, false);
+                    case "--mode-interlock-confirm":
+                        if (args.Length != 3) return Usage();
+                        return Client("mode-interlock-confirm", new Dictionary<string, object> { { "Mode", args[1] }, { "Generation", args[2] } }, false);
+                    case "--emergency-release-mode":
+                        if (!IsElevated()) throw new UnauthorizedAccessException("An elevated caller is required.");
+                        ClashKillSwitch.SetPersistentModeHold(false);
+                        return ClashKillSwitch.ModeInterlockHasObjects() ? 3 : 0;
                     case "--uninstall-check": return UninstallCheck();
                     default: return Usage();
                 }
@@ -183,8 +359,10 @@ namespace MihomoAppGuard
             // verify-now can run a 15 s egress check plus a first-hop check; leave room for both.
             // App Control may refresh two policies and restart two packaged helpers.
             // Keep the pipe connection deadline short while allowing the serialized mutation to finish.
-            int responseTimeout = command == "apply" || command == "disable" ? 600000 : 45000;
-            string reply = AppGuardClient.Send(pipe, json.Serialize(req), ExePath, 30000,
+            bool modeInterlock = command.StartsWith("mode-interlock-", StringComparison.Ordinal);
+            int responseTimeout = modeInterlock ? 6000 : (command == "apply" || command == "disable" ? 600000 : 45000);
+            int connectTimeout = modeInterlock ? 2500 : 30000;
+            string reply = AppGuardClient.Send(pipe, json.Serialize(req), ExePath, connectTimeout,
                 responseTimeoutMs: responseTimeout);
             Console.WriteLine(reply);
             var d = PolicyJson.ParseValue(reply) as Dictionary<string, object>;
@@ -344,6 +522,11 @@ namespace MihomoAppGuard
 
         private static int UninstallCheck()
         {
+            if (ClashKillSwitch.ModeInterlockHasObjects())
+            {
+                Console.WriteLine("MODE_INTERLOCK_PRESENT");
+                return 3;
+            }
             bool present = WfpRuleExecutor.AnyProductObjectsPresent();
             if (!present)
             {

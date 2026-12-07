@@ -10,12 +10,6 @@ public sealed partial class ClashKillSwitch
     private const uint FilterNotFound = 0x80320003;
     private const int MaxApplicationPaths = 16;
 
-    [DllImport("fwpuclnt.dll")]
-    private static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
-
-    [DllImport("fwpuclnt.dll")]
-    private static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
-
     public static string[] ValidateApplicationPolicy(string[] executablePaths, int proxyPort)
     {
         if (executablePaths == null || executablePaths.Length < 1 || executablePaths.Length > MaxApplicationPaths)

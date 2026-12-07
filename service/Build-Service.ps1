@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
 Builds MihomoAppGuard.exe (service, session host and CLI) with the .NET Framework 4.x compiler.
@@ -21,6 +21,7 @@ $sources = @(
     'AppGuard.Policy.cs', 'AppGuard.Plan.cs', 'AppGuard.Wfp.cs', 'AppGuard.Net.cs',
     'AppGuard.Verify.cs', 'AppGuard.Ipc.cs', 'AppGuard.Engine.cs', 'AppGuard.SystemDns.cs', 'AppGuard.PackageTagPolicy.cs', 'AppGuard.PackageProcessTags.cs', 'AppGuard.Service.cs'
 ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$sources += Join-Path (Split-Path -Parent $PSScriptRoot) 'KillSwitch.cs'
 
 [void](New-Item -ItemType Directory -Force -Path $OutputDirectory)
 $out = Join-Path $OutputDirectory 'MihomoAppGuard.exe'

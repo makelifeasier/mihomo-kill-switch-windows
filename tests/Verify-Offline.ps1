@@ -15,7 +15,7 @@ no WFP changes, no service installation, no TUN or network changes. Everything i
   8. Build a payload zip from the release whitelist and build the installer from it.
 #>
 [CmdletBinding()]
-param([string]$OutputDirectory)
+param([string]$OutputDirectory, [string]$ManagedCoreDirectory)
 
 $ErrorActionPreference = 'Stop'
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
@@ -108,6 +108,15 @@ Step 'Build installer from whitelist payload' {
         Copy-Item -LiteralPath $path -Destination $stage
     }
     Copy-Item -LiteralPath $exe -Destination $stage
+    if ($ManagedCoreDirectory) {
+        $core = Join-Path $ManagedCoreDirectory 'verge-mihomo.exe'
+        $manifest = Join-Path $ManagedCoreDirectory 'managed-core.sha256'
+        $expected = (Get-Content -LiteralPath $manifest -Raw).Trim()
+        if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash -ine $expected) {
+            throw 'The approved Mihomo binary does not match its managed manifest.'
+        }
+        Copy-Item -LiteralPath $core,$manifest -Destination $stage
+    }
     $zip = Join-Path $OutputDirectory 'payload-check.zip'
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -458,6 +458,7 @@ namespace MihomoKillSwitchSetup
                     }
                 }
                 if (installedFiles.Count == 0) throw new InvalidOperationException("Embedded payload was empty.");
+                Program.VerifyManagedCorePayload(stagingDir);
 
                 if (hadExistingDir)
                 {
@@ -737,7 +738,7 @@ namespace MihomoKillSwitchSetup
 
         internal static void CheckProtectionOffBeforeInstall()
         {
-            CheckProtectionOffBeforeInstall(() => ReadWfpSublayerActive(true));
+            CheckProtectionOffBeforeInstall(() => ReadWfpSublayerActive(true) || ReadModeProtectionPolicyActive());
         }
 
         internal static void CheckProtectionOffBeforeInstall(Func<bool> readProtectionActive)
@@ -747,6 +748,54 @@ namespace MihomoKillSwitchSetup
                 throw new InvalidOperationException(L10n.IsZh
                     ? "断线保护当前已开启，安装已暂停，当前托盘会继续运行。请先关闭需要防直连的应用，再在托盘中手动关闭保护，然后重试。升级完成后，请手动开启保护并确认状态，再恢复使用。也可以取消并保留当前版本。"
                     : "Kill switch protection is active. Setup has paused and left the tray running. Close apps that must not connect directly, then turn off protection in the tray and retry. After upgrading, turn protection back on and verify it before reopening those apps. Cancel to keep the current version.");
+            }
+        }
+
+        internal static void VerifyManagedCorePayload(string directory)
+        {
+            string manifest = Path.Combine(directory, "managed-core.sha256");
+            string core = Path.Combine(directory, "verge-mihomo.exe");
+            bool haveManifest = File.Exists(manifest), haveCore = File.Exists(core);
+            if (!haveManifest && !haveCore) return;
+            if (!haveManifest || !haveCore || !File.Exists(Path.Combine(directory, AppGuardExeName)) ||
+                new FileInfo(manifest).Length > 80)
+                throw new InvalidDataException("The managed Mihomo payload is incomplete.");
+            string expected = File.ReadAllText(manifest).Trim();
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            using (var file = File.OpenRead(core))
+            {
+                string actual = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "");
+                if (!String.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The managed Mihomo core failed SHA-256 verification.");
+            }
+        }
+
+        internal static bool ReadModeProtectionPolicyActive()
+        {
+            string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "MihomoKillSwitch", "mode-interlock.json");
+            try
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (stream.Length >= 16384) throw new InvalidDataException("Mode policy is too large.");
+                    using (var reader = new StreamReader(stream))
+                    {
+                        var policy = new JavaScriptSerializer().DeserializeObject(reader.ReadToEnd()) as Dictionary<string, object>;
+                        object rawMode;
+                        if (policy == null || !policy.TryGetValue("mode", out rawMode) || !(rawMode is string))
+                            throw new InvalidDataException("Mode policy is malformed.");
+                        return !String.Equals((string)rawMode, "off", StringComparison.Ordinal);
+                    }
+                }
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(L10n.IsZh
+                    ? "无法核对模式保护状态。请先在托盘确认已关闭保护。"
+                    : "The mode protection state could not be checked. Confirm that protection is off in the tray.", ex);
             }
         }
 
@@ -762,7 +811,8 @@ namespace MihomoKillSwitchSetup
             {
                 Guid slotA = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdca");
                 Guid slotB = new Guid("f0b8df84-27ae-4c4d-8e27-6666217ecdcb");
-                foreach (Guid g in includeSession ? new[] { slotA, slotB, AppProtectionSublayers[1] } : new[] { slotA, slotB })
+                Guid modeGate = new Guid("73801f58-7eef-4aba-8a1a-be9645f02780");
+                foreach (Guid g in includeSession ? new[] { slotA, slotB, modeGate, AppProtectionSublayers[1] } : new[] { slotA, slotB, modeGate })
                 {
                     Guid k = g;
                     IntPtr sub = IntPtr.Zero;
@@ -975,8 +1025,8 @@ if ($owned.Count) { [Console]::WriteLine('PRESENT') } else { [Console]::WriteLin
             bool exists = RunSc("query " + AppGuardServiceName, out o) == 0;
             if (exists) CheckAppGuardServiceLocation(Path.GetDirectoryName(exePath));
             int rc = exists
-                ? RunSc("config " + AppGuardServiceName + " " + bin + " start= auto", out o)
-                : RunSc("create " + AppGuardServiceName + " " + bin + " start= auto obj= LocalSystem DisplayName= \"Mihomo Kill Switch Application Protection\"", out o);
+                ? RunSc("config " + AppGuardServiceName + " " + bin + " start= auto depend= BFE", out o)
+                : RunSc("create " + AppGuardServiceName + " " + bin + " start= auto depend= BFE obj= LocalSystem DisplayName= \"Mihomo Kill Switch Application Protection\"", out o);
             if (rc != 0) throw new InvalidOperationException("Service registration failed: " + o.Trim());
             RunSc("description " + AppGuardServiceName + " \"Single writer of Mihomo Kill Switch application rules. Stopping it keeps the rules; disable protection in the tray to remove them.\"", out o);
             // Restart after a crash; a crash never removes rules.
@@ -1186,7 +1236,7 @@ if ($owned.Count) { [Console]::WriteLine('PRESENT') } else { [Console]::WriteLin
             try
             {
                 CheckAppGuardServiceLocation(installDir);
-                globalRulesPresent = ReadWfpSublayerActive();
+                globalRulesPresent = ReadWfpSublayerActive() || ReadModeProtectionPolicyActive();
                 appRulesPresent = ReadAppProtectionObjectsPresent() || ReadPackageTagPoliciesPresent() || ReadOwnedDnsRoutePresent();
             }
             catch (InvalidOperationException ex)
@@ -1205,8 +1255,8 @@ if ($owned.Count) { [Console]::WriteLine('PRESENT') } else { [Console]::WriteLin
             if (globalRulesPresent)
             {
                 MessageBox.Show(L10n.IsZh
-                    ? "全局断线保护仍处于开启状态，已暂停卸载。请先关闭需要防直连的应用，在托盘中手动关闭全局断线保护，再重试卸载。"
-                    : "Global Protection is still enabled. Close apps that must not connect directly, turn off Global Protection in the tray, then retry uninstall.",
+                    ? "全局或规则保护仍处于开启状态，已暂停卸载。请先关闭需要防直连的应用，在托盘中关闭模式保护，再重试卸载。"
+                    : "Global or Rule protection is active. Close apps that must not connect directly, turn off mode protection in the tray, then retry uninstall.",
                     L10n.UninstallTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }

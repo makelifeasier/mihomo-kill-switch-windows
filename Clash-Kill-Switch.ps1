@@ -167,8 +167,8 @@ function Resolve-EffectiveSettings {
     return $s
 }
 
-function Test-ProtectedExecutableDirectory([string]$DirPath) {
-    if ([string]::IsNullOrWhiteSpace($DirPath) -or !(Test-Path -LiteralPath $DirPath -PathType Container)) { return $false }
+function Test-ProtectedExecutablePath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or !(Test-Path -LiteralPath $Path)) { return $false }
     $allowedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
     $leafWriteMask = [System.Security.AccessControl.FileSystemRights]::WriteData -bor
                      [System.Security.AccessControl.FileSystemRights]::AppendData -bor
@@ -184,12 +184,18 @@ function Test-ProtectedExecutableDirectory([string]$DirPath) {
                           [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
                           [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
                           [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes
-    $cur = Get-Item -LiteralPath $DirPath -Force
-    $isLeaf = $true
+    $cur = Get-Item -LiteralPath $Path -Force
+    $depth = 0
     while ($null -ne $cur) {
         if (($cur.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-        $mask = if ($isLeaf) { $leafWriteMask } else { $ancestorDangerMask }
-        foreach ($ace in (Get-Acl -LiteralPath $cur.FullName).Access) {
+        $acl = Get-Acl -LiteralPath $cur.FullName
+        $isLeafOrParent = $depth -lt 2
+        if ($isLeafOrParent) {
+            $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+            if (!$owner -or $allowedSids -notcontains $owner.Value) { return $false }
+        }
+        $mask = if ($isLeafOrParent) { $leafWriteMask } else { $ancestorDangerMask }
+        foreach ($ace in $acl.Access) {
             if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
             if (($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
             if (([int64]$ace.FileSystemRights -band [int64]$mask) -eq 0) { continue }
@@ -198,8 +204,8 @@ function Test-ProtectedExecutableDirectory([string]$DirPath) {
                 if ($allowedSids -notcontains $sid) { return $false }
             } catch { return $false }
         }
-        $isLeaf = $false
-        $cur = $cur.Parent
+        $depth++
+        $cur = if ($cur.PSIsContainer) { $cur.Parent } else { $cur.Directory }
     }
     return $true
 }
@@ -305,14 +311,20 @@ function Find-BytePattern([byte[]]$Buffer, [int]$Start, [byte[]]$Pattern) {
     return -1
 }
 
-function ConvertFrom-HttpResponseBytes([byte[]]$Bytes) {
-    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return '' }
+function ConvertFrom-HttpResponseBytes([byte[]]$Bytes, [int]$ExpectedStatus = 200, [switch]$RequireResponse) {
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) {
+        if ($RequireResponse) { throw 'The approved Mihomo controller returned no HTTP response.' }
+        return ''
+    }
     $crlf2 = [byte[]]@(13, 10, 13, 10)
     $crlf = [byte[]]@(13, 10)
     $sepIdx = Find-BytePattern $Bytes 0 $crlf2
-    if ($sepIdx -lt 0) { return '' }
+    if ($sepIdx -lt 0) {
+        if ($RequireResponse) { throw 'The approved Mihomo controller returned incomplete HTTP headers.' }
+        return ''
+    }
     $headerText = [System.Text.Encoding]::ASCII.GetString($Bytes, 0, $sepIdx)
-    if ($headerText -notmatch '^HTTP/1\.[01] 200\b') { throw 'Mihomo controller did not return HTTP 200.' }
+    if ($headerText -notmatch ("^HTTP/1\.[01] {0}\b" -f $ExpectedStatus)) { throw "Mihomo controller did not return HTTP $ExpectedStatus." }
     $bodyStart = $sepIdx + 4
     if ($headerText -notmatch '(?im)^Transfer-Encoding:\s*chunked\b') {
         return [System.Text.Encoding]::UTF8.GetString($Bytes, $bodyStart, $Bytes.Length - $bodyStart)
@@ -338,20 +350,43 @@ function ConvertFrom-HttpResponseBytes([byte[]]$Bytes) {
     }
 }
 
-function Invoke-MihomoPipeGet([string]$PipeName, [string]$ApiPath) {
+function Invoke-MihomoPipeRequest(
+    [string]$PipeName,
+    [string]$ApiPath,
+    [ValidateSet('GET', 'PATCH', 'PUT', 'POST')][string]$Method = 'GET',
+    [string]$Body = '',
+    [string]$ExpectedCoreHash = ''
+) {
     $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $PipeName,
         [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
     $ms = [System.IO.MemoryStream]::new()
     try {
         $pipe.Connect(2500)
-        $req = [System.Text.Encoding]::ASCII.GetBytes("GET $ApiPath HTTP/1.0`r`nHost: localhost`r`nConnection: close`r`n`r`n")
+        if ($ExpectedCoreHash) {
+            $serverProcessId = [ClashKillSwitch]::NamedPipeServerProcessId($pipe)
+            $coreImage = (Get-Process -Id $serverProcessId).Path
+            if (!$coreImage -or !(Test-ProtectedExecutablePath $coreImage) -or
+                (Get-FileHash -LiteralPath $coreImage -Algorithm SHA256).Hash -ine $ExpectedCoreHash) {
+                throw 'The live control pipe is not served by the installed, approved Mihomo core.'
+            }
+        }
+        if ($ApiPath -notin '/configs', '/proxies', '/rules', '/clashkill-interlock') {
+            throw 'Unexpected local Mihomo controller resource.'
+        }
+        $eol = [string][char]13 + [char]10
+        $bodyBytes = [Text.Encoding]::UTF8.GetBytes($Body)
+        $headers = if ($bodyBytes.Length) { 'Content-Type: application/json{0}Content-Length: {1}{0}' -f $eol,$bodyBytes.Length } else { '' }
+        $head = '{0} {1} HTTP/1.0{2}Host: localhost{2}Connection: close{2}{3}{2}' -f $Method,$ApiPath,$eol,$headers
+        $req = [byte[]]([Text.Encoding]::ASCII.GetBytes($head) + $bodyBytes)
         $write = $pipe.WriteAsync($req, 0, $req.Length)
         if (!$write.Wait(2500)) { throw 'Mihomo controller write timed out.' }
         $buf = New-Object byte[] 8192
         $deadline = [Diagnostics.Stopwatch]::StartNew()
+        $readTimeout = if ($Method -eq 'GET') { 3000 } else { 22000 }
+        $status = if ($Method -eq 'GET') { 200 } else { 204 }
         while ($true) {
             $read = $pipe.ReadAsync($buf, 0, $buf.Length)
-            if (!$read.Wait([Math]::Max(0, 3000 - [int]$deadline.ElapsedMilliseconds))) {
+            if (!$read.Wait([Math]::Max(0, $readTimeout - [int]$deadline.ElapsedMilliseconds))) {
                 throw 'Mihomo controller response timed out.'
             }
             $n = $read.Result
@@ -359,11 +394,67 @@ function Invoke-MihomoPipeGet([string]$PipeName, [string]$ApiPath) {
             $ms.Write($buf, 0, $n)
             if ($ms.Length -gt 8MB) { throw 'Mihomo controller response is too large.' }
         }
-        return (ConvertFrom-HttpResponseBytes $ms.ToArray())
+        return (ConvertFrom-HttpResponseBytes $ms.ToArray() $status -RequireResponse:([bool]$ExpectedCoreHash))
     } finally {
         $pipe.Dispose()
         $ms.Dispose()
     }
+}
+
+function Invoke-MihomoPipeGet([string]$PipeName, [string]$ApiPath) {
+    Invoke-MihomoPipeRequest $PipeName $ApiPath
+}
+
+function Get-InstalledModeProtectionCore {
+    $root = Split-Path -Parent $script:SettingsPath
+    $manifest = Get-Item -LiteralPath (Join-Path $root 'managed-core.sha256') -Force -ErrorAction SilentlyContinue
+    if (!$manifest -or $manifest.PSIsContainer -or !(Test-ProtectedExecutablePath $manifest.FullName)) {
+        throw 'Rule protection requires the approved Mihomo core and its manifest from the ClashKill installer.'
+    }
+    $hash = [IO.File]::ReadAllText($manifest.FullName).Trim()
+    if ($hash -notmatch '^[0-9a-f]{64}$') { throw 'Invalid installed Mihomo core manifest.' }
+    $path = Join-Path $root 'verge-mihomo.exe'
+    if (!(Test-ProtectedExecutablePath $path) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $hash) {
+        throw 'The installed managed Mihomo core failed local verification.'
+    }
+    return @{ Path = $path; Hash = $hash }
+}
+
+function Get-ModeProtectionController {
+    $installed = Get-InstalledModeProtectionCore
+    $hash = $installed.Hash
+    $client = Get-MihomoClientContext
+    if (!$client.Pipe) { throw 'Rule protection requires an approved Mihomo local named pipe.' }
+    $capability = (Invoke-MihomoPipeRequest $client.Pipe '/clashkill-interlock' -ExpectedCoreHash $hash) | ConvertFrom-Json
+    if ($capability.version -ne 1) { throw 'The running Mihomo core does not support the required mode interlock.' }
+    return @{ Pipe = $client.Pipe; Hash = $hash }
+}
+
+function Invoke-ModeProtectionBroker(
+    [ValidateSet('status','stage','off','hold')][string]$Action,
+    [ValidateSet('global','rule')][string]$Mode,
+    [switch]$Claude
+) {
+    $root = Split-Path -Parent $script:SettingsPath
+    $exe = Get-Item -LiteralPath (Join-Path $root 'MihomoAppGuard.exe') -Force -ErrorAction SilentlyContinue
+    if (!$exe -or $exe.PSIsContainer -or !(Test-ProtectedExecutablePath $exe.FullName)) {
+        throw 'The ClashKill mode protection service is unavailable.'
+    }
+    $argsForBroker = @("--mode-interlock-$Action")
+    if ($Action -eq 'stage') {
+        if (!$Mode -or ($Claude -and $Mode -ne 'rule')) { throw 'Invalid requested protection mode.' }
+        $argsForBroker += $Mode
+        if ($Claude) { $argsForBroker += '--claude' }
+    }
+    $output = @(& $exe.FullName @argsForBroker)
+    $exit = $LASTEXITCODE
+    if ($exit -ne 0) { throw "The ClashKill mode protection service rejected the request ($exit)." }
+    $reply = ($output -join [Environment]::NewLine) | ConvertFrom-Json
+    if ($reply.Ok -ne $true -or (($Action -in 'stage','hold') -and $reply.Held -ne $true) -or
+        ($Action -eq 'off' -and ($reply.Held -ne $false -or $reply.Mode -ne 'off'))) {
+        throw 'The ClashKill service did not verify the requested network state.'
+    }
+    return $reply
 }
 
 function Invoke-LocalMihomoGet([hashtable]$Client, [string]$ApiPath) {
@@ -681,7 +772,7 @@ function Test-MihomoControllerDrift([bool]$PinUpstreamIps, [string]$ExpectedIpFi
             } else {
                 (DriftText 'Clash 控制器或上游节点解析异常（核心可能重启或配置变更），请检查后点「应用 / 刷新节点」。' 'Could not resolve the Clash controller or upstream. Check the core, then click Apply or Refresh Node.')
             }
-            return [pscustomobject]@{ Drifted = $true; Reason = $reason }
+            return [pscustomobject]@{ Drifted = $true; Reason = $reason; ModeConflict = [bool]($res.Mode -and $res.Mode -ne 'global') }
         }
         if ($ExpectedIpFingerprint -and $res.IpFingerprint -ne $ExpectedIpFingerprint) {
             return [pscustomobject]@{
