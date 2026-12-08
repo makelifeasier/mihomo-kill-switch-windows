@@ -16,6 +16,10 @@ using System.Windows.Forms;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
+
 namespace MihomoKillSwitchSetup
 {
     internal static class NativeDwm
@@ -30,7 +34,7 @@ namespace MihomoKillSwitchSetup
 
         internal static string AppTitle { get { return IsZh ? "Mihomo 断线保护" : "Mihomo Kill Switch"; } }
         internal static string SetupTitle { get { return IsZh ? "Mihomo 断线保护 安装向导" : "Mihomo Kill Switch Setup"; } }
-        internal static string Subtitle { get { return IsZh ? "Windows WFP 内核级防直连保护 · v1.1.0-rc7" : "Windows WFP Kernel-Level Leak Protection · v1.1.0-rc7"; } }
+        internal static string Subtitle { get { return IsZh ? "Windows WFP 内核级防直连保护 · v1.1.0" : "Windows WFP Kernel-Level Leak Protection · v1.1.0"; } }
         internal static string Desc { get { return IsZh ? "为 Clash Verge Rev / Mihomo Party / FlClash / Nyanpasu 提供断网不直连、策略组防回落及开机自启托盘。" : "Prevents direct traffic leaks on TUN drop or node fallback for Clash Verge Rev, Mihomo Party, FlClash, and Nyanpasu."; } }
         internal static string PathLabel { get { return IsZh ? "安装位置（受保护目录）" : "Install Location (Protected Directory)"; } }
         internal static string Browse { get { return IsZh ? "浏览..." : "Browse..."; } }
@@ -539,7 +543,7 @@ namespace MihomoKillSwitchSetup
                     using (RegistryKey key = Registry.LocalMachine.CreateSubKey(Program.UninstallRegPath))
                     {
                         key.SetValue("DisplayName", L10n.AppTitle);
-                        key.SetValue("DisplayVersion", "1.1.0-rc7");
+                        key.SetValue("DisplayVersion", "1.1.0");
                         key.SetValue("Publisher", "Mihomo Kill Switch");
                         key.SetValue("InstallLocation", targetDir);
                         key.SetValue("DisplayIcon", icoPath);

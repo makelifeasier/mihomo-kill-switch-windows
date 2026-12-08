@@ -39,7 +39,7 @@ function Step([string]$name, [scriptblock]$body) {
 }
 
 function Invoke-Child([string]$script, [string[]]$arguments) {
-    $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) + $arguments
+    $all = @('-NoProfile', '-File', $script) + $arguments
     $ErrorActionPreference = 'Continue'   # native stderr is data; the exit code decides
     $out = & $ps @all 2>&1
     $code = $LASTEXITCODE
