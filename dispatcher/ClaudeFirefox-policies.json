@@ -1,0 +1,29 @@
+{
+  "policies": {
+    "Proxy": {
+      "Mode": "manual",
+      "Locked": true,
+      "HTTPProxy": "127.0.0.1:17890",
+      "SSLProxy": "127.0.0.1:17890",
+      "UseHTTPProxyForAllProtocols": true,
+      "Passthrough": ""
+    },
+    "DNSOverHTTPS": {
+      "Enabled": false,
+      "Locked": true,
+      "Fallback": false
+    },
+    "DisableFirefoxAccounts": true,
+    "DontCheckDefaultBrowser": true,
+    "Preferences": {
+      "network.http.http3.enable": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "media.peerconnection.enabled": {
+        "Value": false,
+        "Status": "locked"
+      }
+    }
+  }
+}
