@@ -1,4 +1,14 @@
-# Windows Mihomo / Clash Kill Switch（便携候选版 v1.1.0-rc7）
+# Mihomo Kill Switch for Windows
+
+[English quick start](#english-quick-start)
+
+[下载 v1.2.0、校验文件与对应源码](https://github.com/makelifeasier/mihomo-kill-switch-windows/releases/tag/v1.2.0) · [使用前须知](https://makelifeasier.github.io/mihomo-kill-switch-windows/)
+
+Windows x64 托盘工具，提供全局保护、规则保护和可选的应用保护。安装器未签名，请先核对发布页的 SHA-256。升级前请阅读随附迁移说明。应用保护可在退出托盘后继续生效。
+
+> 当前分支保留旧版代码。构建 v1.2.0 请使用发布附件中的应用及内核源码。以下内容仅适用于旧版。
+
+## 旧版文档 · v1.1.0-rc7
 
 [项目主页](https://makelifeasier.github.io/mihomo-kill-switch-windows/)
 
@@ -69,3 +79,9 @@
 | `README.md` | 本使用说明 |
 
 > 注：本压缩包按白名单打包，已排除本机 `settings.json`、`client.local.json`、任何订阅/YAML/密钥、抓包与验收日志、`Native-Claude-Guard` 以及旧版安装器与旧 VBS/CMD 快捷脚本。首次运行如需自定义开关，程序会在受保护目录内使用强默认配置。
+
+## English quick start
+
+Windows x64 tray utility for Clash Verge Rev with TUN. Use the release assets for the current source and upgrade notes. Optional app protection can persist after exit. Public IPv6 and QUIC coverage remains unverified.
+
+[Download and release notes](https://github.com/makelifeasier/mihomo-kill-switch-windows/releases/latest) · [All projects](https://makelifeasier.github.io/)
