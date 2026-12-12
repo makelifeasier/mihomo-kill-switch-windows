@@ -4,21 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mihomo Kill Switch｜Clash Verge Rev Windows 11 断网保护</title>
-<meta name="description" content="下载 Windows Mihomo Kill Switch v1.1.0-rc7 候选版安装器、便携 ZIP 和校验文件。优先支持启用 TUN 的 Clash Verge Rev。">
+<meta name="description" content="Windows x64 版 Mihomo Kill Switch 下载、升级与校验说明。适用于 Clash Verge Rev TUN 用户。">
 <link rel="canonical" href="https://makelifeasier.github.io/mihomo-kill-switch-windows/">
 <style>body{font:1.125rem/1.65 system-ui,sans-serif;margin:10vh auto;padding:0 1.5rem;max-width:42rem;color:#20242b}a{color:#1752a3}h1,h2{line-height:1.2}h2{margin-top:1.8rem}li+li{margin-top:.4rem}</style>
+<meta property="og:title" content="Mihomo Kill Switch">
+<meta property="og:description" content="为使用 TUN 的 Clash Verge Rev 提供断流保护。">
+<meta property="og:url" content="https://makelifeasier.github.io/mihomo-kill-switch-windows/">
+<meta property="og:image" content="https://makelifeasier.github.io/mihomo-kill-switch-windows/cover.png">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
 </head>
 <body>
 <main>
-<h1>Mihomo Kill Switch for Windows</h1>
-<p>用于 Clash Verge Rev 的 Windows 托盘断网保护工具。配置好 TUN 并开启保护后，工具使用 Windows Filtering Platform（WFP）动态规则，降低代理断开时流量回落到物理网卡直连的风险。当前下载为 v1.1.0-rc7 候选版。</p>
-<h2>下载 Windows 候选版</h2><p><a href="https://github.com/makelifeasier/mihomo-kill-switch-windows/releases/tag/v1.1.0-rc7">查看安装器、便携 ZIP 和 SHA-256 校验文件</a></p><h2>适用环境</h2><p>优先支持 Windows 11 x64、Windows PowerShell 5.1 和已启用 TUN 的 Clash Verge Rev。其他 Mihomo 客户端的实机验收以及公网 IPv6 断流验证仍有限制。</p><p>启动前请阅读 <a href="https://github.com/makelifeasier/mihomo-kill-switch-windows#readme">首次启动、保护状态和退出恢复说明</a>。</p>
-<h2>为什么启动后显示保护关闭？</h2>
-<p>候选版启动托盘时默认关闭保护。先确认 Clash Verge Rev 正在运行且 TUN 已开启，再在托盘里开启保护，并按使用说明核对状态。退出托盘进程后，Windows 会释放该进程的动态过滤规则。</p>
-<section lang="en">
-<h2>Clash Verge Rev kill switch on Windows 11</h2>
-<p>A Windows tray utility for users who already run Clash Verge Rev with TUN enabled. The release candidate includes an installer, a portable ZIP, and SHA-256 checksums. The documented test target is Windows 11 x64 with Windows PowerShell 5.1. Public IPv6 coverage has not been verified.</p>
-</section>
-</main>
-</body>
-</html>
+<h1>Mihomo Kill Switch for Windows</h1><p>为使用 TUN 的 Clash Verge Rev 提供断流保护。提供全局保护、规则保护及可选的应用保护。</p>
+<h2>下载与升级</h2><p><a href="https://github.com/makelifeasier/mihomo-kill-switch-windows/releases/tag/v1.2.0">下载 v1.2.0 安装器、SHA-256 清单和对应源码</a></p>
+<p>安装器未签名，请先校验。RC7 用户升级前请按照发布说明处理旧规则。首次使用规则保护，请先阅读随附的接管与恢复指南。</p>
+<h2>退出后保护还在吗？</h2><p>应用保护可在托盘退出和重启后继续生效。请核对实际状态，确认保护就绪后再启动相关应用。隔离环境测试未覆盖公网 IPv6 或公网 QUIC。</p><p lang="en">Windows x64 tray utility for Clash Verge Rev with TUN. Use the release assets for the current source and upgrade notes. Optional app protection can persist after exit. Public IPv6 and QUIC coverage remains unverified.</p><p><a href="https://makelifeasier.github.io/">← Make Life Easier · 全部工具</a></p></main></body></html>
